@@ -29,7 +29,7 @@ pub const SWEEP_CENTRE: f32 = 0.02;
 /// feedback just off the middle and all the way. Tuned by measurement (see
 /// the tests): on loud noise all the way, the channel gets about 2.2 dB
 /// louder (the filter in the loop takes some of each repeat). Mixxx's 0.8
-/// and 0.9 would make it about 5 dB.
+/// and 0.9 measure 3.3 dB here, and build up more on a steady loop.
 const ECHO_SEND: f32 = 0.7;
 const ECHO_FEEDBACK: (f32, f32) = (0.3, 0.75);
 /// The echo's time in beats, by thirds of the knob's turn: to the left
