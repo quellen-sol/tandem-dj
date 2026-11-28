@@ -1,8 +1,8 @@
 # Denon SC Live 4: deck layers and jog wheels
 
-**Status:** DECK confirmed on a unit on 2026-11-24 by a DJ's DECK button check (v0.15.1, report [6]): it leaves deck switching to the software. Researched 2026-11-23, when an owner reported that DECK "doesn't work" in Tandem and that "the controller handles the deck switching". Built-in preset "Denon SC Live 4" since v0.11.11; decks C and D since preset 14.
+**Status:** DECK confirmed on a unit on 2026-11-24 by a DJ's DECK button check (v0.15.1, report [6]): it leaves deck switching to the software. Researched 2026-11-23, when an owner reported that DECK "doesn't work" in Tandem and that "the controller handles the deck switching". Built-in preset "Denon SC Live 4" since v0.11.11; decks C and D since preset 14; KEY LOCK / KEY SYNC, SHIFT + PITCH BEND tempo ranges and the Sweep FX buttons since preset 15 (2026-11-28, asked for by an owner, not yet tried on a unit).
 
-This covers only DECK, the jog wheel screens' deck number and mixer channels 3 and 4 (what decks C and D need), and [the jog wheels](#the-jog-wheels), whose turn the sources disagree about and nobody has recorded yet. The rest of the map is in the preset's comments in `crates/tandem-core/src/mapping.rs` (`denon_sc_live_4`). Status bytes are written as sent (`94 1F` = note 0x1F on MIDI channel 5). Tandem's `Trigger` channel is the status byte's low digit.
+This covers DECK, the jog wheel screens' deck number and mixer channels 3 and 4 (what decks C and D need), [the jog wheels](#the-jog-wheels), whose turn the sources disagree about and nobody has recorded yet, and [KEY LOCK, tempo ranges and Sweep FX](#key-lock-tempo-ranges-and-sweep-fx-preset-15). The rest of the map is in the preset's comments in `crates/tandem-core/src/mapping.rs` (`denon_sc_live_4`). Status bytes are written as sent (`94 1F` = note 0x1F on MIDI channel 5). Tandem's `Trigger` channel is the status byte's low digit.
 
 ## Why DECK did nothing (up to preset 13)
 
@@ -88,14 +88,39 @@ Researched 2026-11-24, when an owner's wheels went wrong after they learned them
 - **Jog wheel screens:** `Mapping::deck_displays`, sent as Mixxx sends them, without its start-up SysEx.
 - **DECK's light:** sent like the other buttons' (127 on C or D, 1 on A or B), in case there is one.
 
+## KEY LOCK, tempo ranges and Sweep FX (preset 15)
+
+Asked for on 2026-11-28 by an owner: "key sync / shift key sync", "the options to switch the range the tempo fader reaches (+25, +50, +100)" with "shift pitch bend to adjust", and the Sweep FX buttons, "a mini pad that I can select from 4 given options, only one at a time, that control the filter knob below the low knob". Nothing here has been seen on a unit.
+
+| | Message | Grade | Sources |
+|---|---|---|---|
+| KEY LOCK / KEY SYNC, left and right | `94 22 7F` / `94 22 00`, `95 22 7F` / `95 22 00` (let go with velocity 0); the same for both of the side's decks | read in a mapping made on a unit | [1] |
+| SHIFT + KEY LOCK | SHIFT (`94 1C`) and then the same `94 22`: SHIFT is tracked in software | inferred from the mapping | [1] |
+| KEY LOCK light | note on `94 22` / `95 22`, velocity 127 lit, 1 dim; 0 for dark is a guess | read in a mapping; 0 not verified | [1] |
+| What the button does | the SC Live 4's own page calls it Key Sync: held during playback, key sync to the track on the other active deck; SHIFT + press, back to the track's original key. It says nothing of a tap; the guide's general page has "press Key Lock" lock or unlock the key on the units that have the button, the SC Live 4 among them. VirtualDJ's SC Live 4 page calls it KEYLOCK: a press locks the key, held over a second it matches the other deck's key, SHIFT + it resets the key. Mixxx: a tap is key lock, 500 ms held is key sync, SHIFT + it resets the key | guide; VirtualDJ's manual; read in a mapping | [4]; [10]; [1] |
+| SHIFT + PITCH BEND − / + | SHIFT (`94 1C`) and then PITCH BEND's own `94 1D` / `94 1E` (right side `95`) | inferred from the mappings | [1] [2] |
+| What SHIFT + PITCH BEND does | steps the pitch fader's range through ±4, 8, 10, 20, 50 and 100%, and the deck info shows the range. VirtualDJ: "the previous/next available % range". Mixxx steps its list the same way and stops at the ends, with no wrap | guide; VirtualDJ's manual; read in a mapping | [4]; [10]; [1] |
+| Pitch fader middle | coarse half `B4 1F` / `B5 1F` assumed to be 64 at the middle (fine half on CC 0x4B) | inferred; not captured | [1] [2] |
+| Sweep FX buttons | notes on `9F`: FILTER `0x15`, ECHO `0x16`, NOISE `0x17`, WASH OUT `0x18`; let go with velocity 0 | read in a mapping made on a unit | [1] |
+| Sweep FX lights | note on to the same notes: 127 chosen, 1 dim. Mixxx flashes the chosen one while a knob is off the middle | read in a mapping | [1] |
+| What Sweep FX do in Engine OS | one chosen at a time for every channel's SWEEP FX knob (`B0`–`B3` `0B`); pressing the chosen one turns it off. Filter: low-pass left, high-pass right. Echo: shorter delay left, longer right, more feedback either way. Noise: pink left, white right. Wash Out: a 1-beat echo all the way left that also mutes the channel, a ½-beat echo all the way right | guide | [4] |
+
+**What Tandem does:**
+
+- **KEY LOCK** is `Target::KeyLockOrSync`, layered like the side's other controls: a tap (let go within 0.5 s) is key lock, and holding it 0.5 s turns key sync on while it's still held. SHIFT + it is `Target::KeySyncOff`: key sync off and the key back to 0, key lock as it was. Lit (127) while key synced, dim (1) with key lock on, 0 with it off.
+- **SHIFT + PITCH BEND −/+** is `Target::TempoRangeDown` / `TempoRangeUp` on each side's four decks, layered like the bend buttons. Tandem's ranges are ±6, 8, 10, 16, 25, 50 and 100%, not the unit's ±4% and ±20% (the owner asked for 25, 50 and 100). The range is the booth's own setting and changes no tempo. The unit's own range display isn't driven: its 7" screen is inactive in computer mode [1], and no message for it is known.
+- **The pitch fader** is read by its coarse half as 7-bit, with 64 taken as exactly the middle (as Mixxx reads a 7-bit control), so the middle is 0% even at ±100%.
+- **The Sweep FX buttons** are `Target::SweepFx` for the whole mixer, not layered: a press chooses one, a press on the chosen one turns them off. Lit 127 when chosen, 1 otherwise; Tandem doesn't flash it. Tandem's own echo, noise and wash out are shaped after the guide and Mixxx's mapping, not measured against the unit (`docs/DESIGN.md`, Sweep FX).
+
 ## Sources
 
 1. Mixxx PR #17201, "Denon SC Live 4: add controller mapping" (open): `Denon-SC-Live-4-scripts.js` at 5d977dd6, lines 224–261 and 400–470, and its manual page. https://github.com/mixxxdj/mixxx/pull/17201
 2. Vi_Ti's Traktor mapping `denon-sc-live-4-vt-0-2.tsi`, attached to https://community.native-instruments.com/discussion/45563/denon-dj-sc-live-4-traktor-mapping
 3. Mixxx PR #4027 (Denon Prime 4), review comment of 2022-07-14: https://github.com/mixxxdj/mixxx/pull/4027#discussion_r920952146
-4. Engine OS user guide v5.3.0: p.25 (DECK and the jog display's active deck) and the Track End Warning setting (the flashing DECK button).
+4. Engine OS user guide v5.3.0: p.25 (DECK and the jog display's active deck), the Track End Warning setting (the flashing DECK button), the SC Live 4's Sweep FX buttons (item 25, p.24), Key Sync (42) and Pitch Bend (44, p.25), and pp.51–52 (the pitch fader's ranges, key lock, key reset and key sync). https://cdn.inmusicbrands.com/engine/53/PRIME%204%2C%20PRIME%204%2B%2C%20PRIME%202%2C%20PRIME%20GO%2C%20PRIME%20GO%2B%2C%20SC%20LIVE%204%2C%20SC%20LIVE%202%20-%20User%20Guide%20-%20v5.3.0.pdf
 5. VirtualDJ's and Serato's SC Live 4 pages describe DECK as switching layers 1/3 and 2/4, but both drive the unit through Denon's own driver, so they say nothing about plain MIDI.
 6. A DJ's `deck-check` report, Tandem v0.15.1, 2026-11-24 16:22 UTC (kept as test data in `deck_check.rs`: `CHECKED`).
 7. Mixxx PR #12047 (Denon Prime GO), `Denon-Prime-GO.midi.xml` at fcf0cd50. https://github.com/mixxxdj/mixxx/pull/12047
 8. Mixxx's Numark Mixstream Pro mapping (merged, PR #15732): `B2 37` / `B2 4D`, touch note 0x21.
 9. Denon's LC6000 PRIME MIDI Specification v1.0, "Double Precision Control": Jog Wheel, upper byte CC 55, lower byte CC 54, relative data. https://cdn.inmusicbrands.com/denondj/lc6000/LC6000-PRIME-MIDI-Specification-v1.0.pdf
+10. VirtualDJ's SC Live 4 manual, Decks: KEYLOCK and PITCH BEND. https://virtualdj.com/manuals/hardware/denon/sclive4/layout/decks.html

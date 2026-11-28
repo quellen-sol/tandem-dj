@@ -656,6 +656,86 @@ In computer mode before opening Tandem. Only the check's own messages have been 
 6. Does DECK have a light, and is it lit on C and D?
 7. Leave it a while, and play: does either screen ever show the wrong number or flicker?
 
+## Round 17 (v0.17): key sync, tempo ranges and sweep FX
+
+Asked for by an SC Live 4 owner: the unit's KEY LOCK / KEY SYNC button, its SHIFT + PITCH BEND tempo ranges and its four Sweep FX buttons, each working as in Engine OS.
+
+- **KEY LOCK / KEY SYNC on the Denon SC Live 4**, as in Engine OS: tap KEY LOCK for key lock, hold it for half a second to key sync the deck to the master, and press SHIFT + KEY LOCK to release key sync and go back to the track's own key. The light is lit while key synced, dim with key lock on and dark with it off, on all four decks.
+  - **Key sync stays on until it's released.** The deck follows the master's key (or the key of the deck it's mixed with) as it changes: a new master, a new track, a key shift, key lock, or the master's tempo with its key lock off. Pitch bends and nudges on the master don't move it. Changing the key by hand, turning key lock off, loading, ejecting or making the deck the master ends key sync, and the key stays where it is. If the deck it follows goes away, it keeps its key and matches again when one comes back.
+  - **MATCH KEY on screen is now key sync:** lit while it's on; click again to release it.
+  - **Learn** has Key lock, Key sync on/off, Key sync off, and Key lock (tap) / key sync (hold) for other controllers.
+- **Tempo ranges, one for each deck: ±6, 8, 10, 16, 25, 50 or 100%.** The range shows beside each deck's tempo slider; click it to pick another. Settings → Controller sets all four decks at once (it says "mixed" when they differ). The range you had goes to all four.
+  - **On the SC Live 4, SHIFT + PITCH BEND −/+** makes that deck's fader reach less far or further, stopping at ±6% and ±100%. DECK switches it with the side, and a message names the new range. Any controller can learn it, and the step-by-step setup gives it to any mapping with a SHIFT that Tandem keeps track of.
+  - **Changing the range never moves the tempo.** At ±8% with the fader at +4%, switch to ±50%: still +4%. Push the fader up and it rises from there; bring the fader back to the middle and it's exactly 0%. From the middle on, the new range applies.
+  - **At ±100%** the bottom of the fader stops the track and the top plays it at double speed. Those are now the room's limits (they were ±50%), synced decks included: a synced deck follows its master all the way. A deck stopped by its tempo is silent, key lock or not.
+  - **The middle of a 7-bit tempo fader is exactly 0%** on every range (the SC Live 4's was +0.06% at ±8%, and would have been +0.8% at ±100%). This also changes, very slightly, the first reading of a 14-bit fader such as the FLX6's, before its fine half arrives.
+- **Sweep FX: what the filter knobs do, for the whole mixer.** **FILTER** (where every room starts, so nothing changes until someone picks another), **ECHO**, **NOISE** or **WASH OUT**, or off, when the knobs do nothing. They sit where the filter is, before the channel fader, so the headphone cue hears them and the fader takes them away.
+  - **ECHO:** left, shorter echoes (down to ¼ beat); right, longer ones (up to 1 beat); more feedback the further it's turned. The track stays at full level.
+  - **NOISE:** pink noise to the left, white to the right, louder the further the knob is turned, and only while the deck plays.
+  - **WASH OUT:** the track fades into its own echo: 1 beat all the way left, ½ beat all the way right, where the track is gone and the echo carries on.
+  - Echoes are timed from the deck's BPM and ring out when the knob comes back to the middle. In the middle, the knobs make no sound and cost nothing.
+  - **On the SC Live 4** its four SWEEP FX buttons pick them, lit while chosen. Pressing the lit one turns sweep FX off. **On screen,** the two-deck mixer has the four buttons in its title row; in the four-deck and compact mixers, the knob row's name (FILTER, ECHO, NOISE, WASH or OFF) opens them. Other controllers can learn them (Mixer group).
+  - Only the filter counts towards the "can the room hear it" rule for loading and ejecting: a deck washed out to its echo still counts as heard.
+- **Saved SC Live 4 mappings pick all of it up by themselves** (preset 15), keeping the DJ's own controls: SHIFT + KEY LOCK goes where KEY LOCK is, and SHIFT + PITCH BEND where the pitch bend buttons are.
+- Protocol version 19: v0.17 can't share a room with v0.16 or earlier, so everyone in the room, broadcasters included, needs v0.17.
+
+None of this has been tried on an SC Live 4 or listened to yet. The MIDI messages come from Mixxx's SC Live 4 mapping, not from the unit (see [controllers/denon-sc-live-4.md](controllers/denon-sc-live-4.md)).
+
+### Test plan for key sync
+
+On the SC Live 4:
+
+1. Load A and B with detected keys and play A. Tap B's KEY LOCK: does its light go from dim to dark, and KEY LOCK on screen go off? Tap again: dim again?
+2. Hold B's KEY LOCK: does key sync come on after about half a second, before you let go? Is the light fully lit, MATCH KEY lit on screen, and B's key shift A's key or its relative?
+3. Shift A's key with + on screen: does B follow? Turn A's key lock off and move its tempo fader a long way: does B follow?
+4. Hold pitch bend on A: does B stay put?
+5. SHIFT + KEY LOCK on B: does key sync go off and the key go to +0, with key lock still on (dim)?
+6. Turn key sync on again, then press − on B: does key sync go off and the key stay where you put it?
+7. Press MASTER on B: does key sync go off and B keep its key? Load a new track on B: does it go off?
+8. Press DECK and repeat 1–2 on decks C and D. Do the lights follow DECK?
+9. Does the KEY LOCK light really go dark with key lock off, rather than dim?
+10. Hold KEY LOCK on a deck with no detected key: nothing happens?
+
+In a room with two DJs:
+
+1. DJ 2 holds KEY LOCK on B: is MATCH KEY lit, and B's key the same, in both booths?
+2. DJ 1 changes A's key: does B follow in both booths?
+3. Pull one DJ's network for 20 s while keys change: same keys and lights afterwards?
+
+### Test plan for tempo ranges
+
+On the SC Live 4, in computer mode before opening Tandem:
+
+1. Left fader in the middle: does deck A show +0.00%? Step SHIFT + PITCH BEND + up to ±100%: still +0.00%?
+2. SHIFT + PITCH BEND + five times on the left: does the range beside A's slider go ±10, 16, 25, 50, 100% and stay there, with a message each time? SHIFT + PITCH BEND − down to ±6%: does it stop there?
+3. PITCH BEND without SHIFT: does it still bend? With the right SHIFT held and the left PITCH BEND: the range?
+4. Press DECK on the left, then SHIFT + PITCH BEND: does deck C's range change and deck A's stay? Back to A: is A's as you left it?
+5. ±8%, fader about three quarters up (+4%): switch to ±50%. Does the tempo stay at +4%, with nothing heard? Nudge the fader up: does it rise smoothly from +4%? Back to the middle: exactly 0%?
+6. ±50% at about +25%, then down to ±8%: does it stay +25%? Back to the middle: 0%?
+7. ±100%: fader all the way down. Does the track stop, silent, with KEY LOCK on and off? All the way up: double speed, with no crackle?
+8. Two decks synced, one at ±100%: pull its fader to the bottom, then up again. Do both stop and come back on the beat, with no freeze?
+9. SYNC on a deck, SYNC off (0%), change the range: does the fader still move the tempo from 0% with no jump?
+10. Settings → Controller: with decks on different ranges, does the "all decks" box say "mixed"? Pick ±16%: do all four range labels change, with no tempo moving?
+11. Restart Tandem: are the four ranges as you left them?
+12. Map SHIFT + PITCH BEND on another controller with Learn (hold SHIFT while learning): does it work there too?
+
+### Test plan for sweep FX
+
+On the SC Live 4:
+
+1. On connecting, is FILTER lit and the other three dim? Do the SWEEP FX knobs filter as before?
+2. Press ECHO: does it light, FILTER go dim, and the mixer say ECHO on screen? Turn a playing channel's knob left, then right: shorter echoes left, longer right, on the beat, and more of them further out? Back to the middle: does the echo die away rather than stop dead?
+3. NOISE: pink hiss to the left, brighter white hiss to the right, louder as you turn, never painfully loud? Silent on a paused deck?
+4. WASH OUT all the way left: does the track go and a 1-beat echo carry on? All the way right: a ½-beat echo?
+5. Press the lit button again: do all four go dim, the knobs grey out on screen, and do nothing?
+6. Is anything heard with every knob in the middle, whichever is chosen?
+7. Switch from ECHO to FILTER while a knob is turned: no click, and the echo rings out?
+8. Channel fader down while echoing: does the echo go with it? Headphone cue: is the sweep FX heard there too?
+9. Decks C and D (mixer channels 3 and 4): the same?
+10. Load onto a playing deck whose fader is up and whose knob is at WASH OUT's end: is the load refused (its echo is still heard)?
+
+In a room: does a sweep FX chosen in one booth light the same button and sound the same in the other, and in the broadcast?
+
 ## Next candidates
 
 Rough priority order:
