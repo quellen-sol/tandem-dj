@@ -152,7 +152,7 @@ Compact panels narrow their buttons on a narrow window rather than spill into th
 
 The mixer's meters measure the live lane of the device that plays the master output, in `Lane::render` (`meter.rs`):
 
-- **Channel meters** take each channel's peak after trim, EQ and filter, before the fader. That's what TRIM is for, and the meter keeps moving with the fader down.
+- **Channel meters** take each channel's peak after trim, EQ and filter (or [sweep FX](#sweep-fx)), before the fader. That's what TRIM is for, and the meter keeps moving with the fader down.
 - **The master meter** takes the bus after the faders and crossfader, before this booth's master level, so both booths show the same levels.
 
 Peaks rise at once and fall at 24 dB/s, worked out per 64-frame block on the audio thread. After each callback they're published as `f32` bits in atomics, with a timestamp, so readers never lock and never block the audio. Levels that haven't been updated for 250 ms read as silence, in case the sound card stopped.
@@ -211,6 +211,40 @@ A controller has **FX units**: sections of controls that each work one deck's ba
 | BEATS lights | CC 0x64: 01 and 02 blink ¼ (1/16, 1/8), 03 ¼, 04 ½, 21 ¾, 05 1, 06 1 and 4 (2 beats), 07–0A 4–32; 0B dark | `fx_beat_lights` |
 
 The unit sends nothing on connect and won't say where its strip is. It powers on with FX1-1 selected and both units on CH1, so both start on deck A (`fx_unit_decks` = A, A, C, D), and Tandem follows them from there: CH SELECT reports a unit's channel, and FX SELECT moving onto the other unit reports that unit's. SHIFT + ON/OFF (0x43), SHIFT + BEAT (0x66, 0x6B), MERGE FX, the PAD FX pads and JOG CUTTER stay unbound. Preset version 13 adds the strip, and `upgrade_from` gives saved FLX6 mappings its bindings, its BEATS lights and the units' starting decks.
+
+### Sweep FX
+
+What every channel's filter knob works, one choice for the whole mixer, like the Denon SC Live 4's Sweep FX buttons: **FILTER** (where every room starts, so the knobs do what they always did), **ECHO**, **NOISE**, **WASH OUT**, or off, when the knobs do nothing. Choosing the one that's chosen turns them off, as on the unit.
+
+**Room state.** `RoomState::sweep_fx` (`Option<SweepFx>`; the filter in state saved before there were sweep FX), set by `Action::SweepFx` with a value, not a toggle, so late and reordered moves converge. It's in the digest (protocol 19). The knob is still each deck's `filter`, so moving it, soft takeover and the broadcast work as they did.
+
+**Where they sit.** In the channel strip, where the filter is: trim → EQ → filter or sweep FX → channel meter and headphone cue → fader → crossfader → the deck's FX bank. So the headphone cue hears them, and the channel fader takes them away with the track (unlike the FX bank's tails, which ring on after the fader). `render::KnobFx` holds the channel's filter (`DjFilter`, unchanged) and its `sweep::Sweep`.
+
+- **The filter chosen,** nothing ringing: exactly the filter it always was, bit for bit (a test runs a whole sweep against a bare `DjFilter`, and a room with the filter moved and the FX bank busy renders the same bytes as v0.16.0).
+- **Another chosen, the knob in the middle:** exactly the channel's own sound, and nothing runs, not even the filter. The middle is 4% of the travel wide (`SWEEP_CENTRE`, 0.02 either side): a 7-bit knob at rest sends 63 or 64, never exactly the middle.
+- **A new choice** crossfades the filter's sound and the other's over 10 ms, and an echo that was going rings out on top of whatever comes next. The filter stops once it's faded out, and starts again from silence.
+
+`turn` is how far the knob is from the middle, 0 to 1 past the 2%:
+
+| Sweep FX | Left | Right | Numbers |
+|---|---|---|---|
+| Echo | shorter: ½, ⅜, then ¼ beat, by thirds of the turn | longer: ½, ¾, then 1 beat | Mixxx's 0.5 · 2^±turn beats, on the beat. The channel goes into the echo at 0.7 × turn and the echo comes back at full level, on top of the track at unity. Feedback 0.3 + 0.45 × turn (0.75 all the way) |
+| Noise | pink | white | added at 0.2 RMS (−14 dBFS) × turn²: white peaks at 0.35 all the way, Mixxx's level. Only while the deck makes a sound |
+| Wash Out | 1-beat echo | ½-beat echo | the track at 1 − turn, fed into the echo at turn; feedback 0.6, back at 0.8. All the way, the track is gone and its echo carries on |
+
+- **Echoes** use the FX bank's delay line (`fx::EchoLine`: the 7 kHz low-pass and 90 Hz high-pass in the loop, the 30 ms crossfade to a new time, halving past 2 s), timed from the deck's BPM (`effective_bpm_at`, 120 without a grid), so a tempo change moves them. A new time is crossfaded, not glided: no pitch bend, and the repeats stay on the beat. The knob only sends the channel into the echo, and what's in it is always heard. So back in the middle, or with another sweep FX chosen, the echo keeps its time and dies away at the middle's feedback (0.3: under −60 dB within six repeats; Wash Out keeps its 0.6), then goes idle and forgets its line.
+- **Noise** comes from the room clock's frame (SplitMix64 per frame, each deck its own, pink through Paul Kellet's filter), so every lane and every booth plays the same noise at the same moment, whenever it started. Pink and white have a level each, so turning from one side to the other crossfades them. It follows the deck: a stopped deck doesn't hiss.
+- **Gains** (send, feedback, the track's level, the noise) move over 10 ms, so nothing clicks: a test jumps and sweeps the knob and changes the choice on a low sine, and no step is faster than the sine's own. (`fx::Smooth`, the FX bank's depth included, now lands exactly on its target: near 1 its last steps were too small for an f32 to take, which would have left Wash Out's track at 0.99999 and the channel never idle.)
+
+**Levels** (tests, on loud noise): the echo all the way makes the channel about 2.2 dB louder; Wash Out all the way leaves it about 1.2 dB quieter; the noise is 0.2 RMS either side. On a synthetic loop that repeats exactly every beat the repeats add up: about +9 dB with the echo all the way, +4.5 dB with Wash Out.
+
+**Silent or audible.** The load and eject rule (`render::master_gain`, see [Loading onto a deck](#loading-onto-a-deck)) counts the knob only while it's the filter: an echo, noise or a wash out leaves a deck heard, even at Wash Out's ends, where the track is gone but its echo isn't.
+
+**Cost** (`examples/fx_bench.rs`, on Linux): with sweep FX chosen and the knobs in the middle a lane costs about 0.1% of a core *less* than with the filter, which then doesn't run; one echo, noise or wash out running costs about what the filter did; four echoes about 0.2% more. Each lane allocates two 2-second echo lines per channel, about 1.5 MB per channel at 48 kHz.
+
+**Controller.** `Target::SweepFx { kind }`: a press chooses that sweep FX, a press on the one chosen turns them off. Lit while chosen. Learnable in Settings → Controller (Mixer group); the step-by-step setup doesn't ask for them. The Denon SC Live 4's four buttons are notes 0x15–0x18 on MIDI channel 16, lit 127 when chosen and 1 (dim) otherwise, from Mixxx's mapping (`docs/controllers/denon-sc-live-4.md`). Preset 15 gives them to saved mappings. Its SWEEP FX knobs were already the filter knobs (CC 0x0B on channels 1–4). Mixxx flashes the chosen light while a knob is off the middle; Tandem doesn't.
+
+**On screen.** The two-deck mixer has the four buttons in its title row. The compact and four-deck mixers have no row to spare, so the knob row's name says what the knobs work (FILTER; ECHO, NOISE or WASH in amber; OFF) and a click on it opens the buttons. While sweep FX are off the knobs are greyed out. The broadcast window names the knob row the same way.
 
 ### Key lock and key shift
 
@@ -406,7 +440,7 @@ Nobody loads over music the room can hear. `RoomState::audible_in_master(x, t)` 
 |---|---|---|
 | Channel fader | about 10% and below | its gain is position², so 10% is −40 dB |
 | Crossfader | the far end from the channel's side; never on THRU | every curve cuts the far end completely. Short of it, only Linear gets under −40 dB, in its last 1% |
-| Filter | the last 1% of travel, either way | the sweep alone still lets the bass (low-pass) or the hats (high-pass) through, and only the fade over the last 10% silences it. Measured on pink noise, 1% from the end lets through −40 dB on the low-pass side and −45 dB on the high-pass side; further in, the rule counts only the fade, which errs towards "audible" |
+| Filter (only while the knobs work the filter: see [Sweep FX](#sweep-fx)) | the last 1% of travel, either way | the sweep alone still lets the bass (low-pass) or the hats (high-pass) through, and only the fade over the last 10% silences it. Measured on pink noise, 1% from the end lets through −40 dB on the low-pass side and −45 dB on the high-pass side; further in, the rule counts only the fade, which errs towards "audible" |
 | Trim, EQ | trim all the way down, or all three bands killed | both are zero gain there |
 
 They multiply, so smaller cuts add up (the fader at 30%, −21 dB, with trim down 21 dB is −42 dB). Boosts count too: trim at +12 dB needs the fader lower.
@@ -430,7 +464,7 @@ Two places enforce it (and the same rule for [ejecting](#ejecting)):
 | Shared (in the timeline) | Local (this booth only) |
 |---|---|
 | decks: load, eject, play, cue, hot cues, loops and loop rolls, tempo, bend, nudge, beatgrids | headphone cue (PFL) per deck, which hears the deck without its effects |
-| channel faders, EQ, crossfader, its curve and the assign switches | headphone mix and level |
+| channel faders, EQ, crossfader, its curve and the assign switches, and the sweep FX chosen | headphone mix and level |
 | the sync master | master and broadcast levels, sync click |
 | every deck's effects: each slot's effect, on/off and depth, and the bank's BEATS | showing decks C and D, and the FX strip open or closed |
 | | which deck each of the controller's FX units works |
@@ -475,5 +509,5 @@ Every peer decodes with the same decoder (symphonia) and the loader's exact dura
 
 | Crate | What |
 |---|---|
-| `tandem-core` | Everything platform-independent: `time`, `clock`, `model`, `spin` (records let go mid-spin), `render`, `fx` (effects), `meter` (level meters), `audio` (decode), `net`, `files`, `session`, `library`, `serato`, `mapping` (MIDI learn and soft takeover), `wheel` (reading what a jog wheel sends), `wizard` (the step-by-step controller setup), `deck_check` (the DECK button check), `jog_check` (the jog wheel check), `terms`, `selftest`. Tests run anywhere. |
+| `tandem-core` | Everything platform-independent: `time`, `clock`, `model`, `spin` (records let go mid-spin), `render`, `fx` (effects), `sweep` (sweep FX), `meter` (level meters), `audio` (decode), `net`, `files`, `session`, `library`, `serato`, `mapping` (MIDI learn and soft takeover), `wheel` (reading what a jog wheel sends), `wizard` (the step-by-step controller setup), `deck_check` (the DECK button check), `jog_check` (the jog wheel check), `terms`, `selftest`. Tests run anywhere. |
 | `tandem` | The Windows app: egui UI (`ui_*.rs`, including the broadcast window in `ui_broadcast.rs` and a broadcaster booth's main window in `ui_broadcaster.rs`, the controller setup in `ui_wizard.rs`, the DECK button check in `ui_deck_check.rs` and the jog wheel check in `ui_jog_check.rs`), sound output via cpal/WASAPI (`output.rs`), MIDI via midir (`midi.rs`). |
