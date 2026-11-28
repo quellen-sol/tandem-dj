@@ -76,6 +76,8 @@ const FX_MENU_W: f32 = 6.0;
 const CONTROLS_MIN_H: f32 = 110.0;
 pub(crate) const SYNC_BLUE: Color32 = Color32::from_rgb(40, 120, 200);
 const MASTER_ORANGE: Color32 = Color32::from_rgb(200, 110, 25);
+/// MATCH KEY while key sync is on: brighter than KEY LOCK's purple.
+const KEY_SYNC_PURPLE: Color32 = Color32::from_rgb(150, 90, 230);
 const HOT_CUE_COLORS: [Color32; 8] = [
     Color32::from_rgb(230, 60, 60),
     Color32::from_rgb(255, 160, 40),
@@ -1391,9 +1393,9 @@ impl TandemApp {
                     }),
             )
             .on_hover_text(if master {
-                "This deck is the master: SYNC and MATCH KEY on the other decks match it, and the synced decks follow its tempo. When it stops, runs out or loads a new track, a deck that's playing takes over.".to_string()
+                "This deck is the master: SYNC and MATCH KEY on the other decks match it, and follow its tempo and key while they're on. When it stops, runs out or loads a new track, a deck that's playing takes over.".to_string()
             } else {
-                format!("Make deck {letter} the master: SYNC and MATCH KEY on the other decks match it from now on, and the synced decks follow its tempo. (The first deck to play becomes the master by itself.)")
+                format!("Make deck {letter} the master: SYNC and MATCH KEY on the other decks match it from now on, and follow its tempo and key while they're on. (The first deck to play becomes the master by itself.)")
             })
             .on_disabled_hover_text("The master needs a track with a detected beat.");
         if r.clicked() && !master {
@@ -1453,8 +1455,9 @@ impl TandemApp {
         }
     }
 
-    /// KEY LOCK, key shift and MATCH KEY (against the sync master: see
-    /// `RoomState::key_target`).
+    /// KEY LOCK, key shift and MATCH KEY, which turns key sync on and off
+    /// (against the sync master: see `RoomState::key_target`) and is lit
+    /// while it's on.
     fn key_controls(&mut self, ui: &mut egui::Ui, d: usize, view: &SessionView, compact: bool) {
         let deck = d as u8;
         let st = view.room.decks[d];
@@ -1511,11 +1514,25 @@ impl TandemApp {
         } else {
             RichText::new("MATCH KEY")
         };
+        let mut button = egui::Button::new(label);
+        if st.key_synced {
+            button = button.fill(KEY_SYNC_PURPLE);
+        }
+        let off = "Click: key sync off, and back to this track's own key.";
+        let to = target.and_then(|t| view.room.decks[t].tempo_key());
         let r = ui
-            .add_enabled(shift.is_some(), egui::Button::new(label))
-            .on_hover_text(match target.and_then(|t| view.room.decks[t].sounding_key()) {
+            .add_enabled(shift.is_some() || st.key_synced, button)
+            .on_hover_text(match to {
+                Some(k) if st.key_synced => format!(
+                    "Key sync is on: this deck stays in {} (or its relative key), the key of {}, and follows it when that changes. {off} Changing the key by hand ends it too, and keeps your key.",
+                    tandem_core::keys::camelot(k),
+                    key_deck(view, target)
+                ),
+                _ if st.key_synced => format!(
+                    "Key sync is on, with no key to follow right now: the deck stays in this key until there is one. {off}"
+                ),
                 Some(k) => format!(
-                    "Shift this deck {:+} semitones to sound in {} (or its relative key), matching {}",
+                    "Key sync: shift this deck {:+} semitones to sound in {} (or its relative key), matching {}, and follow that deck's key until you turn it off. Key lock goes on.",
                     shift.unwrap_or(0),
                     tandem_core::keys::camelot(k),
                     key_deck(view, target)
@@ -1524,7 +1541,7 @@ impl TandemApp {
             })
             .on_disabled_hover_text(match target {
                 _ if view.room.master == Some(deck) => format!(
-                    "Deck {} is the master, the one the other decks' MATCH KEY matches: press it on another deck, or MASTER on another deck first.",
+                    "Deck {} is the master, the one the other decks' MATCH KEY follows: press it on another deck, or MASTER on another deck first.",
                     deck_letter(d)
                 ),
                 _ if st.track.is_none() || st.key < 0 => {
@@ -1536,12 +1553,10 @@ impl TandemApp {
                 _ => "No other deck has a track to match.".into(),
             });
         if r.clicked() {
-            if let Some(s) = shift {
-                if !st.key_lock {
-                    self.pending.push(Action::KeyLock { deck, on: true });
-                }
-                self.pending.push(Action::KeyShift { deck, semitones: s });
-            }
+            self.pending.push(Action::KeySync {
+                deck,
+                on: !st.key_synced,
+            });
         }
     }
 
@@ -2570,7 +2585,7 @@ fn track_names(dv: &DeckView) -> (String, String) {
     }
 }
 
-/// The deck MATCH KEY matches, in words: "deck A, the master".
+/// The deck MATCH KEY (key sync) follows, in words: "deck A, the master".
 fn key_deck(view: &SessionView, target: Option<usize>) -> String {
     match target {
         Some(t) if view.room.master == Some(t as u8) => {

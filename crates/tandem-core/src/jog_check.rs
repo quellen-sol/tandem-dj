@@ -2161,7 +2161,7 @@ mod tests {
         let r = c.report(&info(), &m);
         for want in [
             "Tandem jog wheel check\nTandem 1.2.3 · 2026-11-24 06:00 UTC\nController: SC LIVE 4 (MIDI out: yes)",
-            "Mapping: built-in Denon SC Live 4 (preset version 14, ",
+            "Mapping: built-in Denon SC Live 4 (preset version 15, ",
             "Jog wheels in the mapping: 1000 ticks per turn, vinyl mode on, scratch speed 1, ring 1\n",
             "  Deck A · Jog wheel, both (touch decides) <- CC 0x36 · ch 5 (side on deck A), counts around 64, inverted\n",
             "  Deck B · Jog wheel touch (scratch) <- Note 0x21 · ch 6 (side on deck B)\n",

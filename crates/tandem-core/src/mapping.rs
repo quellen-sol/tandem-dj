@@ -123,6 +123,28 @@ pub enum Target {
     SyncMaster {
         deck: u8,
     },
+    /// KEY LOCK: key lock on or off.
+    KeyLock {
+        deck: u8,
+    },
+    /// KEY SYNC: on, the deck keeps sounding in the key of the master, or
+    /// of the deck it's mixed with (see [`RoomState::key_target`]); pressed
+    /// again, it's released, back in the track's own key. Lit while it's on.
+    KeySync {
+        deck: u8,
+    },
+    /// SHIFT + KEY SYNC: key sync off, and the deck back in its track's own
+    /// key. Key lock stays as it is.
+    KeySyncOff {
+        deck: u8,
+    },
+    /// A KEY LOCK button that does key sync too, as on Denon's units: a tap
+    /// turns key lock on or off, and holding it for half a second turns key
+    /// sync on (see [`MidiEngine::let_go_still`]). Lit while key sync is on,
+    /// dim with key lock on and dark with it off.
+    KeyLockOrSync {
+        deck: u8,
+    },
     HotCue {
         deck: u8,
         slot: u8,
@@ -313,6 +335,14 @@ impl Target {
                 format!("Deck {} · Sync off (back to tempo fader)", deck(d))
             }
             Target::SyncMaster { deck: d } => format!("Deck {} · MASTER (sync)", deck(d)),
+            Target::KeyLock { deck: d } => format!("Deck {} · Key lock", deck(d)),
+            Target::KeySync { deck: d } => format!("Deck {} · Key sync on/off", deck(d)),
+            Target::KeySyncOff { deck: d } => {
+                format!("Deck {} · Key sync off (back to the track's key)", deck(d))
+            }
+            Target::KeyLockOrSync { deck: d } => {
+                format!("Deck {} · Key lock (tap) / key sync (hold)", deck(d))
+            }
             Target::HotCue { deck: d, slot } => format!("Deck {} · Hot cue {}", deck(d), slot + 1),
             Target::HotCueClear { deck: d, slot } => {
                 format!("Deck {} · Clear hot cue {}", deck(d), slot + 1)
@@ -424,6 +454,10 @@ impl Target {
             | Sync { deck }
             | SyncOff { deck }
             | SyncMaster { deck }
+            | KeyLock { deck }
+            | KeySync { deck }
+            | KeySyncOff { deck }
+            | KeyLockOrSync { deck }
             | HotCue { deck, .. }
             | HotCueClear { deck, .. }
             | LoopIn { deck }
@@ -558,6 +592,10 @@ impl Target {
             | Sync { .. }
             | SyncOff { .. }
             | SyncMaster { .. }
+            | KeyLock { .. }
+            | KeySync { .. }
+            | KeySyncOff { .. }
+            | KeyLockOrSync { .. }
             | Load { .. }
             | Eject { .. }
             | DeckSelect { .. } => Part::Transport,
@@ -628,6 +666,10 @@ impl Target {
             v.push(Target::SyncMaster { deck: d });
             v.push(Target::BackToStart { deck: d });
             v.push(Target::SyncOff { deck: d });
+            v.push(Target::KeyLock { deck: d });
+            v.push(Target::KeyLockOrSync { deck: d });
+            v.push(Target::KeySync { deck: d });
+            v.push(Target::KeySyncOff { deck: d });
             v.push(Target::Load { deck: d });
             v.push(Target::Eject { deck: d });
             v.push(Target::DeckSelect { deck: d });
@@ -872,6 +914,12 @@ impl Binding {
         self.shift && matches!(self.target, Target::Eject { .. })
     }
 
+    /// SHIFT + KEY LOCK releasing key sync, on a controller whose SHIFT
+    /// Tandem keeps track of.
+    fn is_shift_key_release(&self) -> bool {
+        self.shift && matches!(self.target, Target::KeySyncOff { .. })
+    }
+
     /// The control, and what else it needs: "SHIFT + Note 0x0f · ch 5 (pad
     /// mode: rolls)".
     pub fn label(&self) -> String {
@@ -1062,7 +1110,7 @@ impl DeckDisplayPace {
 }
 
 /// Bump when built-in presets gain controls; saved mappings pick them up.
-pub const PRESET_VERSION: u32 = 14;
+pub const PRESET_VERSION: u32 = 15;
 /// The first preset version whose decks can take turns on a side's controls
 /// (see [`Binding::layered`]): the Denon SC Live 4's.
 const FIRST_LAYERED_PRESET: u32 = 14;
@@ -1223,8 +1271,10 @@ impl Mapping {
         // Only what the DJ has on a control keeps the preset's off it: a
         // DECK button the preset binds to two decks gets both.
         let own = self.bindings.clone();
-        // SHIFT + LOAD goes where the DJ has LOAD (`shift_load_ejects`).
-        for b in preset.bindings.iter().filter(|b| !b.is_shift_load()) {
+        // SHIFT + LOAD goes where the DJ has LOAD (`shift_load_ejects`), and
+        // SHIFT + KEY LOCK where they have KEY LOCK (`shift_key_releases`).
+        let shift_twin = |b: &&Binding| b.is_shift_load() || b.is_shift_key_release();
+        for b in preset.bindings.iter().filter(|b| !shift_twin(b)) {
             let trigger_used = own.iter().any(|x| x.overlaps(b));
             if !trigger_used {
                 self.bindings.push(b.clone());
@@ -1233,6 +1283,9 @@ impl Mapping {
         }
         if preset.bindings.iter().any(Binding::is_shift_load) {
             added += self.shift_load_ejects();
+        }
+        if preset.bindings.iter().any(Binding::is_shift_key_release) {
+            added += self.shift_key_releases();
         }
         for m in &preset.meters {
             if !self
@@ -1549,6 +1602,36 @@ impl Mapping {
         self.bindings.len() - before
     }
 
+    /// The preset releases key sync with SHIFT + KEY LOCK: SHIFT + each of
+    /// this mapping's KEY LOCK buttons that do key sync too releases it on
+    /// that deck, unless the DJ has something on that already. A button the
+    /// DJ uses for something else keeps doing it with SHIFT. Returns how
+    /// many were added.
+    fn shift_key_releases(&mut self) -> usize {
+        let releases: Vec<Binding> = self
+            .bindings
+            .iter()
+            .filter(|b| !b.shift)
+            .filter_map(|b| match b.target {
+                Target::KeyLockOrSync { deck } => Some(Binding {
+                    target: Target::KeySyncOff { deck },
+                    shift: true,
+                    light: None,
+                    ..b.clone()
+                }),
+                _ => None,
+            })
+            .collect();
+        let own = self.bindings.clone();
+        let before = own.len();
+        self.bindings.extend(
+            releases
+                .into_iter()
+                .filter(|r| !own.iter().any(|b| b.overlaps(r))),
+        );
+        self.bindings.len() - before
+    }
+
     pub(crate) fn bind(&mut self, trigger: Trigger, target: Target) -> &mut Binding {
         self.bindings.push(Binding {
             trigger,
@@ -1832,6 +1915,9 @@ pub struct MidiEngine {
     sides: [u8; 2],
     /// [`Target::Shift`] buttons held.
     shift: HashSet<Trigger>,
+    /// When each deck's [`Target::KeyLockOrSync`] button was pressed, while
+    /// it's held and holding it hasn't turned key sync on yet.
+    key_hold: [Option<i64>; DECKS],
     /// Buttons held, and what pressing them did: letting go goes to the
     /// same targets, even if SHIFT or the pad mode changed in between (a
     /// roll always ends when its pad is let go). What two of them hold ends
@@ -1852,7 +1938,7 @@ pub struct MidiEngine {
 /// A and B only, and no DECK buttons or SHIFT + LOAD.
 #[cfg(test)]
 pub(crate) fn sc_live_4_preset_13() -> Mapping {
-    let mut m = builtin_preset("SC LIVE 4").unwrap();
+    let mut m = sc_live_4_preset_14();
     m.preset_version = 13;
     m.deck_displays.clear();
     m.bindings.retain(|b| {
@@ -1863,6 +1949,21 @@ pub(crate) fn sc_live_4_preset_13() -> Mapping {
     for b in &mut m.bindings {
         b.layered = false;
     }
+    m
+}
+
+/// The Denon SC Live 4's built-in mapping as it was at preset 14: no KEY
+/// LOCK / KEY SYNC.
+#[cfg(test)]
+pub(crate) fn sc_live_4_preset_14() -> Mapping {
+    let mut m = builtin_preset("SC LIVE 4").unwrap();
+    m.preset_version = 14;
+    m.bindings.retain(|b| {
+        !matches!(
+            b.target,
+            Target::KeyLockOrSync { .. } | Target::KeySyncOff { .. }
+        )
+    });
     m
 }
 
@@ -1937,6 +2038,10 @@ const LEARN_MESSAGES: usize = 400;
 const LEARN_PAUSE_US: i64 = 3_000_000;
 /// How long a button that sends control changes is held down, at least.
 const PRESS_US: i64 = 15_000;
+/// Holding a [`Target::KeyLockOrSync`] button this long turns key sync on;
+/// let go sooner, it was a tap. (Mixxx's SC Live 4 mapping takes half a
+/// second for a hold.)
+const KEY_HOLD_US: i64 = 500_000;
 
 impl MidiEngine {
     pub fn new(mapping: Mapping, tempo_range: f64) -> Self {
@@ -1967,6 +2072,7 @@ impl MidiEngine {
             pad_modes: [PadMode::default(); DECKS],
             sides: [0, 1],
             shift: HashSet::new(),
+            key_hold: [None; DECKS],
             held: HashMap::new(),
             fx_deck: mapping_fx_decks(&mapping),
             resend: Vec::new(),
@@ -1986,6 +2092,7 @@ impl MidiEngine {
         self.pad_modes = [PadMode::default(); DECKS];
         self.sides = [0, 1];
         self.shift.clear();
+        self.key_hold = [None; DECKS];
         self.held.clear();
         self.resend.clear();
     }
@@ -2057,12 +2164,21 @@ impl MidiEngine {
 
     /// Called every few milliseconds by the controller thread, with the
     /// shared time (us): a platter without a touch sensor that has been
-    /// still for a moment has been let go of.
+    /// still for a moment has been let go of, and a KEY LOCK button that
+    /// does key sync too, held for [`KEY_HOLD_US`], turns key sync on while
+    /// it's still held.
     pub fn let_go_still(&mut self, now: i64) -> Vec<Action> {
         let mut out = Vec::new();
         for d in 0..DECKS {
             if self.hold[d].is_some_and(|last| now - last >= HOLD_STILL_US) {
                 out.extend(self.platter_let_go(d));
+            }
+            if self.key_hold[d].is_some_and(|since| now - since >= KEY_HOLD_US) {
+                self.key_hold[d] = None;
+                out.push(Action::KeySync {
+                    deck: d as u8,
+                    on: true,
+                });
             }
         }
         out
@@ -2654,6 +2770,22 @@ impl MidiEngine {
                 Target::SyncMaster { deck } if down => {
                     out.push(MidiOut::Action(Action::Master { deck }))
                 }
+                Target::KeyLock { deck } if down => {
+                    let on = !room.decks[deck as usize].key_lock;
+                    out.push(MidiOut::Action(Action::KeyLock { deck, on }));
+                }
+                Target::KeySync { deck } if down => {
+                    let on = !room.decks[deck as usize].key_synced;
+                    out.push(MidiOut::Action(Action::KeySync { deck, on }));
+                }
+                Target::KeySyncOff { deck } if down => {
+                    out.push(MidiOut::Action(Action::KeySync { deck, on: false }))
+                }
+                Target::KeyLockOrSync { deck } => {
+                    if let Some(a) = self.key_lock_or_sync(deck, down, room) {
+                        out.push(MidiOut::Action(a));
+                    }
+                }
                 Target::DeckSelect { deck } if down => self.deck_selected(deck),
                 Target::HotCue { deck, slot } => out.push(MidiOut::Action(if down {
                     Action::HotCue { deck, slot }
@@ -2781,6 +2913,29 @@ impl MidiEngine {
                 _ => {}
             }
         }
+    }
+
+    /// A KEY LOCK button that does key sync too ([`Target::KeyLockOrSync`])
+    /// pressed or let go. Let go within [`KEY_HOLD_US`], it was a tap: key
+    /// lock on or off. Held that long, it turns key sync on: while it's
+    /// held (see [`MidiEngine::let_go_still`]), or when it's let go if
+    /// that's the first moment Tandem sees it, and letting go of it then
+    /// does nothing more.
+    fn key_lock_or_sync(&mut self, deck: u8, down: bool, room: &RoomState) -> Option<Action> {
+        let d = deck as usize;
+        if down {
+            self.key_hold[d] = Some(self.now);
+            return None;
+        }
+        let since = self.key_hold[d].take()?;
+        Some(if self.now - since >= KEY_HOLD_US {
+            Action::KeySync { deck, on: true }
+        } else {
+            Action::KeyLock {
+                deck,
+                on: !room.decks[d].key_lock,
+            }
+        })
     }
 
     /// An FX unit's ON/OFF for `slot`. Switching a slot on first sets its
@@ -3505,7 +3660,13 @@ impl MidiEngine {
             if !self.in_mode(b) {
                 continue;
             }
-            let (lit, unlit) = b.light.unwrap_or((0x7F, 0x00));
+            let (lit, mut unlit) = b.light.unwrap_or((0x7F, 0x00));
+            if let Target::KeyLockOrSync { deck } = b.target {
+                // Dim only while key lock is on: dark with it off.
+                if !room.decks[deck as usize].key_lock {
+                    unlit = 0;
+                }
+            }
             if in_use.insert(key) || (on && !out[i].1) {
                 out[i] = (key, on, if on { lit } else { unlit });
             }
@@ -3530,6 +3691,14 @@ impl MidiEngine {
             }
             Target::Sync { deck } => room.decks[deck as usize].synced,
             Target::SyncMaster { deck } => room.master == Some(deck),
+            Target::KeyLock { deck } => room.decks[deck as usize].key_lock,
+            Target::KeySync { deck } => room.decks[deck as usize].key_synced,
+            // Lit while key synced, and dim with key lock on (see
+            // `light_states`). A light that can't be dim is lit for key lock.
+            Target::KeyLockOrSync { deck } => {
+                let d = &room.decks[deck as usize];
+                d.key_synced || (d.key_lock && b.light.is_none_or(|(_, dim)| dim == 0))
+            }
             Target::Pfl { deck } => local.pfl[deck as usize],
             // Lit while looping; LOOP IN also while it waits for LOOP OUT.
             Target::LoopIn { deck } => {
@@ -3939,6 +4108,10 @@ const DENON_ROLL_PAD: Option<(u8, u8)> = Some((63, 17));
 /// cues (SHIFT + pad clears one), beat loops of ¼ to 32 beats, and loop
 /// rolls of 1/16 to 8 beats. SLICER (0x0E) is left alone: Tandem has no
 /// slicer, so pressing it keeps the pads as they were.
+///
+/// KEY LOCK (note 0x22) works as in Engine OS ([`Target::KeyLockOrSync`]):
+/// a tap is key lock, holding it key sync, and SHIFT + it releases key
+/// sync. Preset version 15 adds it.
 fn denon_sc_live_4(device: &str) -> Mapping {
     let mut m = Mapping::empty(device);
     m.preset = Some("Denon SC Live 4".to_string());
@@ -3974,6 +4147,15 @@ fn denon_sc_live_4(device: &str) -> Mapping {
             .shift = true;
         m.bind(Trigger::note(ch, 0x08), Target::Sync { deck }).light = DENON_BUTTON;
         m.bind(Trigger::note(ch, 0x08), Target::SyncOff { deck })
+            .shift = true;
+        // KEY LOCK / KEY SYNC, as in Engine OS: a tap is key lock, holding
+        // it half a second turns key sync on, and SHIFT + it releases key
+        // sync. Note 0x22, let go with velocity 0, and its light takes 127,
+        // 1 (dim) or 0, by Mixxx's mapping (written on a unit; not seen
+        // here, and 0 being dark is a guess).
+        m.bind(Trigger::note(ch, 0x22), Target::KeyLockOrSync { deck })
+            .light = DENON_BUTTON;
+        m.bind(Trigger::note(ch, 0x22), Target::KeySyncOff { deck })
             .shift = true;
         m.bind(Trigger::note(ch, 0x21), Target::JogTouch { deck });
         // Turning the jog wheel: one message for its platter and its edge,
@@ -6563,6 +6745,240 @@ mod tests {
         assert_eq!(send(&mut e, [0x9F, 0x01, 0x00]), []);
     }
 
+    /// KEY LOCK on the SC Live 4, as in Engine OS: a tap is key lock, held
+    /// half a second it's key sync (while it's still held), and SHIFT + it
+    /// releases key sync, on whichever deck the side is on.
+    #[test]
+    fn sc_live_4_key_lock_taps_holds_and_shift_releases() {
+        /// The side's SHIFT (0x1C) or KEY LOCK (0x22) pressed or let go at
+        /// time `t`.
+        fn at(e: &mut MidiEngine, status: u8, note: u8, down: bool, t: i64) -> Vec<MidiOut> {
+            let v = if down { 0x7F } else { 0x00 };
+            let (room, local) = (RoomState::default(), LocalParams::default());
+            e.handle_at(&[status, note, v], t, &room, &local)
+        }
+        let mut e = sc_live_4();
+        let mut t = 1_000_000;
+        for (side, deck) in [(0u8, 0u8), (1, 1), (0, 2), (1, 3)] {
+            let status = 0x94 + side;
+            if deck >= 2 {
+                tap(&mut e, status, 0x1F);
+            }
+            // A tap: key lock off (every deck starts with it on).
+            assert_eq!(at(&mut e, status, 0x22, true, t), []);
+            assert_eq!(
+                at(&mut e, status, 0x22, false, t + 300_000),
+                act(Action::KeyLock { deck, on: false })
+            );
+            assert_eq!(e.let_go_still(t + 900_000), []);
+            // Held: key sync once half a second has gone, and letting go
+            // does nothing more.
+            t += 1_000_000;
+            assert_eq!(at(&mut e, status, 0x22, true, t), []);
+            assert_eq!(e.let_go_still(t + 499_000), []);
+            assert_eq!(
+                e.let_go_still(t + 500_000),
+                [Action::KeySync { deck, on: true }]
+            );
+            assert_eq!(e.let_go_still(t + 600_000), []);
+            assert_eq!(at(&mut e, status, 0x22, false, t + 900_000), []);
+            // Let go before a look at the clock saw it: still a hold.
+            t += 2_000_000;
+            assert_eq!(at(&mut e, status, 0x22, true, t), []);
+            assert_eq!(
+                at(&mut e, status, 0x22, false, t + 520_000),
+                act(Action::KeySync { deck, on: true })
+            );
+            assert_eq!(e.let_go_still(t + 600_000), []);
+            // SHIFT + it: released at once, and holding it does nothing more.
+            t += 1_000_000;
+            at(&mut e, status, 0x1C, true, t);
+            assert_eq!(
+                at(&mut e, status, 0x22, true, t),
+                act(Action::KeySync { deck, on: false })
+            );
+            assert_eq!(e.let_go_still(t + 1_000_000), []);
+            assert_eq!(at(&mut e, status, 0x22, false, t + 1_000_000), []);
+            at(&mut e, status, 0x1C, false, t + 1_000_000);
+            t += 2_000_000;
+        }
+        // Pressed without SHIFT and held while SHIFT goes down: still a hold.
+        at(&mut e, 0x95, 0x22, true, t);
+        at(&mut e, 0x95, 0x1C, true, t + 100_000);
+        assert_eq!(
+            e.let_go_still(t + 500_000),
+            [Action::KeySync { deck: 3, on: true }]
+        );
+    }
+
+    /// Lit while key synced, dim with key lock on, dark with it off; for the
+    /// deck the side is on.
+    #[test]
+    fn sc_live_4_key_lock_light() {
+        let mut e = sc_live_4();
+        let local = LocalParams::default();
+        let mut room = RoomState::default();
+        let light = |e: &MidiEngine, room: &RoomState, status: u8| {
+            let lights = e.lights(room, &local);
+            lights
+                .into_iter()
+                .find(|(k, _)| *k == (status, 0x22))
+                .map(|x| x.1)
+        };
+        assert_eq!(light(&e, &room, 0x94), Some(1));
+        room.decks[0].key_lock = false;
+        assert_eq!(light(&e, &room, 0x94), Some(0));
+        room.decks[0].key_lock = true;
+        room.decks[0].key_synced = true;
+        assert_eq!(light(&e, &room, 0x94), Some(127));
+        assert_eq!(light(&e, &room, 0x95), Some(1), "deck B's");
+        tap(&mut e, 0x94, 0x1F);
+        assert_eq!(light(&e, &room, 0x94), Some(1), "deck C's");
+        room.decks[2].key_lock = false;
+        assert_eq!(light(&e, &room, 0x94), Some(0));
+        tap(&mut e, 0x94, 0x1F);
+        assert_eq!(light(&e, &room, 0x94), Some(127), "deck A's again");
+    }
+
+    #[test]
+    fn key_lock_and_key_sync_can_be_learned() {
+        let mut e = engine();
+        let local = LocalParams::default();
+        let mut room = RoomState::default();
+        let all = Target::all();
+        let targets = [
+            Target::KeyLock { deck: 0 },
+            Target::KeySync { deck: 0 },
+            Target::KeySyncOff { deck: 0 },
+            Target::KeyLockOrSync { deck: 1 },
+        ];
+        for (note, target) in (0x30..).zip(targets) {
+            assert!(all.contains(&target), "{target:?}");
+            assert_eq!(target.group(), (Part::Transport, target.deck()));
+            e.learn = Some(target);
+            let out = e.handle(&[0x90, note, 0x7F], &room, &local);
+            assert!(
+                matches!(&out[..], [MidiOut::Learned(b)] if b.target == target),
+                "{out:?}"
+            );
+            assert_eq!(e.handle(&[0x80, note, 0x00], &room, &local), []);
+        }
+        assert_eq!(
+            Target::KeyLockOrSync { deck: 1 }.label(),
+            "Deck B · Key lock (tap) / key sync (hold)"
+        );
+        let press = |e: &mut MidiEngine, room: &RoomState, note: u8| {
+            let mut out = e.handle(&[0x90, note, 0x7F], room, &local);
+            out.extend(e.handle(&[0x80, note, 0x00], room, &local));
+            out
+        };
+        // KEY LOCK and KEY SYNC turn on and off, by what the room has.
+        assert_eq!(
+            press(&mut e, &room, 0x30),
+            act(Action::KeyLock { deck: 0, on: false })
+        );
+        assert_eq!(
+            press(&mut e, &room, 0x31),
+            act(Action::KeySync { deck: 0, on: true })
+        );
+        assert_eq!(
+            press(&mut e, &room, 0x32),
+            act(Action::KeySync { deck: 0, on: false })
+        );
+        room.decks[0].key_lock = false;
+        room.decks[0].key_synced = true;
+        assert_eq!(
+            press(&mut e, &room, 0x30),
+            act(Action::KeyLock { deck: 0, on: true })
+        );
+        assert_eq!(
+            press(&mut e, &room, 0x31),
+            act(Action::KeySync { deck: 0, on: false })
+        );
+        assert_eq!(
+            press(&mut e, &room, 0x33),
+            act(Action::KeyLock { deck: 1, on: false })
+        );
+        // Plain lights: each lit for what it does. One that can't be dim,
+        // on the button that does both, is lit for key lock too.
+        let lit = |e: &MidiEngine, room: &RoomState| -> Vec<bool> {
+            let leds = e.leds(room, &local);
+            (0x30..0x34)
+                .map(|n| leds.iter().any(|(k, on)| *k == (0x90, n) && *on))
+                .collect()
+        };
+        let mut room = RoomState::default();
+        room.decks[1].key_lock = false;
+        assert_eq!(lit(&e, &room), [true, false, false, false]);
+        room.decks[1].key_lock = true;
+        assert_eq!(lit(&e, &room), [true, false, false, true]);
+        room.decks[0].key_synced = true;
+        room.decks[1].key_synced = true;
+        assert_eq!(lit(&e, &room), [true, true, false, true]);
+    }
+
+    /// Saved at preset 14, before KEY LOCK: it's added, and SHIFT + it, for
+    /// both of each side's decks. A KEY LOCK button the DJ had learned for
+    /// something else keeps doing that, with SHIFT too.
+    #[test]
+    fn saved_sc_live_4_mappings_gain_key_lock() {
+        let preset = builtin_preset("SC LIVE 4").unwrap();
+        let mut plain = sc_live_4_preset_14();
+        plain.jog_ticks_per_rev = Some(1012.0);
+        assert_eq!(plain.upgrade_from(&preset), 8);
+        assert_eq!(lacks(&preset, &plain), [] as [String; 0]);
+        assert_eq!(lacks(&plain, &preset), [] as [String; 0]);
+        assert_eq!(plain.preset_version, PRESET_VERSION);
+        assert_eq!(plain.jog_ticks_per_rev, Some(1012.0));
+        assert_eq!(plain.upgrade_from(&preset), 0, "only once");
+        // Saved as JSON at 14 and loaded again, as the app does it.
+        let json = serde_json::to_vec(&sc_live_4_preset_14()).unwrap();
+        let mut loaded: Mapping = serde_json::from_slice(&json).unwrap();
+        assert!(!loaded.adopt(&preset));
+        loaded.upgrade_from(&preset);
+        assert_eq!(loaded.bindings.len(), preset.bindings.len());
+        let mut e = MidiEngine::new(loaded, 0.08);
+        let (room, local) = (RoomState::default(), LocalParams::default());
+        e.handle_at(&[0x94, 0x22, 0x7F], 0, &room, &local);
+        assert_eq!(
+            e.let_go_still(500_000),
+            [Action::KeySync { deck: 0, on: true }]
+        );
+
+        // The left KEY LOCK learned as RELOOP (on both of the side's decks,
+        // as Learn makes it).
+        let mut custom = sc_live_4_preset_14();
+        for deck in [0, 2] {
+            custom
+                .bind(Trigger::note(4, 0x22), Target::Reloop { deck })
+                .layered = true;
+        }
+        assert_eq!(custom.upgrade_from(&preset), 4, "the right side's");
+        let mut e = MidiEngine::new(custom, 0.08);
+        for deck in [0, 2] {
+            assert_eq!(tap(&mut e, 0x94, 0x22), act(Action::Reloop { deck }));
+            send(&mut e, [0x94, 0x1C, 0x7F]);
+            assert_eq!(tap(&mut e, 0x94, 0x22), act(Action::Reloop { deck }));
+            assert_eq!(
+                tap(&mut e, 0x95, 0x22),
+                act(Action::KeySync {
+                    deck: deck + 1,
+                    on: false
+                })
+            );
+            send(&mut e, [0x94, 0x1C, 0x00]);
+            assert_eq!(
+                tap(&mut e, 0x95, 0x22),
+                act(Action::KeyLock {
+                    deck: deck + 1,
+                    on: false
+                })
+            );
+            tap(&mut e, 0x94, 0x1F);
+            tap(&mut e, 0x95, 0x1F);
+        }
+    }
+
     fn ejects(m: &Mapping) -> Vec<(Trigger, u8, bool, bool)> {
         let mut v: Vec<_> = m
             .bindings
@@ -7521,7 +7937,7 @@ mod tests {
         let preset = builtin_preset("SC LIVE 4").unwrap();
         let rolls = |b: &Binding| b.mode == Some(PadMode::Rolls);
         let mut saved = preset.clone();
-        saved.preset_version = PRESET_VERSION - 1;
+        saved.preset_version = 13;
         saved.bindings.retain(|b| !rolls(b));
         // ...but not on a pad the DJ learned a control onto (it works in
         // every mode), or one they learned a roll onto themselves.

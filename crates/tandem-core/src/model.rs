@@ -158,6 +158,12 @@ pub struct DeckState {
     pub key_shift: i8,
     /// Key lock: tempo changes don't change pitch.
     pub key_lock: bool,
+    /// Key sync (KEY SYNC, or MATCH KEY on screen): the key shift keeps the
+    /// deck in the key its key target sounds in (see
+    /// [`RoomState::key_target`]), until it's released. Always with key
+    /// lock on.
+    #[serde(default)]
+    pub key_synced: bool,
     /// Loop in point (seconds), set by LOOP IN or a beat loop.
     #[serde(default)]
     pub loop_in: Option<f64>,
@@ -213,6 +219,7 @@ impl Default for DeckState {
             key: -1,
             key_shift: 0,
             key_lock: true,
+            key_synced: false,
             loop_in: None,
             loop_out: None,
             looping: false,
@@ -397,21 +404,39 @@ impl DeckState {
     /// How much higher (as a frequency ratio) the deck sounds than the
     /// original recording.
     pub fn pitch_ratio(&self) -> f64 {
+        self.pitch_at(self.rate())
+    }
+
+    /// The same, playing at speed `rate`.
+    fn pitch_at(&self, rate: f64) -> f64 {
         let shift = 2f64.powf(self.key_shift as f64 / 12.0);
         if self.key_lock {
             shift
         } else {
-            shift * self.rate()
+            shift * rate
         }
     }
 
     /// The key the deck is sounding in right now (after key shift and, with
     /// key lock off, tempo), rounded to the nearest semitone.
     pub fn sounding_key(&self) -> Option<i8> {
+        self.key_in(self.pitch_ratio())
+    }
+
+    /// The key the deck sounds in at its tempo: as
+    /// [`DeckState::sounding_key`], leaving out a pitch bend or a nudge.
+    /// What key sync and MATCH KEY match, so nudging a deck doesn't move
+    /// the key of a deck that follows it.
+    pub fn tempo_key(&self) -> Option<i8> {
+        self.key_in(self.pitch_at(self.tempo))
+    }
+
+    /// The track's key, sounding `ratio` times higher.
+    fn key_in(&self, ratio: f64) -> Option<i8> {
         if self.key < 0 {
             return None;
         }
-        let semis = (12.0 * self.pitch_ratio().log2()).round() as i32;
+        let semis = (12.0 * ratio.log2()).round() as i32;
         let pc = (self.key as i32 % 12 + semis).rem_euclid(12);
         Some((pc + if self.key >= 12 { 12 } else { 0 }) as i8)
     }
@@ -839,10 +864,20 @@ pub enum Action {
         deck: u8,
         on: bool,
     },
-    /// Shift the key by this many semitones from the original.
+    /// Shift the key by this many semitones from the original. On a deck
+    /// that's key synced, it ends key sync: the hand wins.
     KeyShift {
         deck: u8,
         semitones: i8,
+    },
+    /// KEY SYNC on: the deck's key shift matches its key target (see
+    /// [`RoomState::key_target`]), with key lock on, and keeps matching it
+    /// (see `settle_keys`). Does nothing if there's nothing to match. Off:
+    /// key sync ends and the deck goes back to its track's own key (key
+    /// shift 0); key lock stays as it is.
+    KeySync {
+        deck: u8,
+        on: bool,
     },
     /// SYNC on: match the sync master's tempo and beat phase (see
     /// [`RoomState::sync_target`]). Both decks are synced from then on, and
@@ -1062,6 +1097,7 @@ impl Action {
             | Master { deck }
             | KeyLock { deck, .. }
             | KeyShift { deck, .. }
+            | KeySync { deck, .. }
             | FxOn { deck, .. }
             | FxDepth { deck, .. }
             | FxSelect { deck, .. }
@@ -1098,6 +1134,7 @@ impl RoomState {
             d.settle_loop();
         }
         self.settle_master(ev.time, ev.action.deck());
+        self.settle_keys();
     }
 
     /// The decks other than `x`, in the order `x` looks at them: its partner
@@ -1136,19 +1173,20 @@ impl RoomState {
         has_beat(&self.decks[x])
     }
 
-    /// The deck that MATCH KEY on deck `x` matches: the sync master, synced
-    /// to it or not. With no master, the deck `x` is mixed against (see
-    /// [`RoomState::mix_partner`]). The master matches nobody.
+    /// The deck that key sync (MATCH KEY) on deck `x` matches: the sync
+    /// master, synced to it or not. With no master, the deck `x` is mixed
+    /// against (see [`RoomState::mix_partner`]). The master matches nobody.
     pub fn key_target(&self, x: usize) -> Option<usize> {
         self.mix_partner(x)
             .filter(|_| self.master_deck() != Some(x))
     }
 
-    /// The key shift MATCH KEY gives deck `x`, to sound in its target's key
-    /// as it sounds now, or that key's relative major/minor. None if there's
-    /// no target, or either deck's key isn't known.
+    /// The key shift key sync gives deck `x`, to sound in its target's key
+    /// as it sounds now at its tempo (see [`DeckState::tempo_key`]), or that
+    /// key's relative major/minor. None if there's no target, or either
+    /// deck's key isn't known.
     pub fn key_match(&self, x: usize) -> Option<i8> {
-        let to = self.decks[self.key_target(x)?].sounding_key()?;
+        let to = self.decks[self.key_target(x)?].tempo_key()?;
         let d = &self.decks[x];
         (d.track.is_some() && d.key >= 0).then(|| crate::keys::match_shift(d.key, to))
     }
@@ -1326,6 +1364,17 @@ impl RoomState {
             self.lead(deck, t);
             return;
         }
+        if let Action::KeySync { on, .. } = ev.action {
+            self.decks[deck].last_touch = ev.origin;
+            if on {
+                self.key_sync_on(deck, t);
+            } else {
+                let d = &mut self.decks[deck];
+                d.key_synced = false;
+                d.key_shift = 0;
+            }
+            return;
+        }
         if let Action::Relock { .. } = ev.action {
             // Automatic, so it doesn't count as anyone touching the deck.
             self.relock(deck, t);
@@ -1466,6 +1515,73 @@ impl RoomState {
         }
     }
 
+    /// KEY SYNC on deck `x`: key lock on, and the key its target sounds in,
+    /// from now on. With nothing to match it does nothing.
+    fn key_sync_on(&mut self, x: usize, t: i64) {
+        let Some(shift) = self.key_match(x) else {
+            return;
+        };
+        let d = &mut self.decks[x];
+        if !d.key_lock {
+            d.reanchor(t);
+            d.key_lock = true;
+        }
+        d.key_shift = shift;
+        d.key_synced = true;
+    }
+
+    /// Keep the key-synced decks in their targets' keys, after every event:
+    /// whatever changed the key a target sounds in (a new master, a new
+    /// track, its key shift, key lock or tempo), they match it again.
+    ///
+    /// - The master has nothing to follow: made the master, a deck's key
+    ///   sync ends, and it keeps its key.
+    /// - A deck whose target goes away keeps its key, and stays synced
+    ///   until there's one to match again.
+    /// - Each deck is matched after the deck it follows, so a chain settles
+    ///   at once. Decks that follow each other round in a ring keep their
+    ///   keys (each matched the next when its key sync went on), so nothing
+    ///   goes round and round; a deck that follows one of them matches it.
+    fn settle_keys(&mut self) {
+        let master = self.master_deck();
+        for (x, d) in self.decks.iter_mut().enumerate() {
+            d.key_synced &= d.key_lock && d.track.is_some() && master != Some(x);
+        }
+        let targets: [Option<usize>; DECKS] = std::array::from_fn(|x| {
+            if self.decks[x].key_synced {
+                self.key_target(x)
+            } else {
+                None
+            }
+        });
+        let mut left: Vec<usize> = (0..DECKS).filter(|&x| targets[x].is_some()).collect();
+        while !left.is_empty() {
+            let ready = left
+                .iter()
+                .position(|&x| targets[x].is_none_or(|y| !left.contains(&y)));
+            match ready {
+                Some(i) => {
+                    let x = left.remove(i);
+                    if let Some(shift) = self.key_match(x) {
+                        self.decks[x].key_shift = shift;
+                    }
+                }
+                None => {
+                    // Every deck left follows another one left: the rings
+                    // keep their keys.
+                    let ring = |x: usize| {
+                        let mut y = x;
+                        (0..DECKS).any(|_| {
+                            y = targets[y].unwrap_or(y);
+                            y == x
+                        })
+                    };
+                    left.retain(|&x| !ring(x));
+                }
+            }
+        }
+    }
+
     /// Put synced deck `x` back on the beat of the group: the master's, or
     /// another synced deck's that's playing. With none playing there's no
     /// beat to be on.
@@ -1587,6 +1703,7 @@ impl RoomState {
             } => {
                 d.key = if (0..24).contains(&key) { key } else { -1 };
                 d.key_shift = 0;
+                d.key_synced = false;
                 d.track = Some(track);
                 d.grid = grid.as_deref().copied();
                 d.synced = false;
@@ -1939,8 +2056,14 @@ impl RoomState {
             Action::KeyLock { on, .. } => {
                 d.reanchor(t);
                 d.key_lock = on;
+                // Key sync needs key lock: off, it ends, and the key stays.
+                d.key_synced &= on;
             }
-            Action::KeyShift { semitones, .. } => d.key_shift = semitones.clamp(-12, 12),
+            // The hand wins over key sync: it ends, and the key stays here.
+            Action::KeyShift { semitones, .. } => {
+                d.key_shift = semitones.clamp(-12, 12);
+                d.key_synced = false;
+            }
             // The effects aren't the track's: none of them moves the
             // playhead or lets go of a roll.
             Action::FxOn { slot, on, .. } => {
@@ -1973,6 +2096,7 @@ impl RoomState {
             | Action::XfAssign { .. }
             | Action::Sync { .. }
             | Action::Master { .. }
+            | Action::KeySync { .. }
             | Action::Relock { .. } => {}
         }
     }
@@ -2028,6 +2152,7 @@ impl RoomState {
             h.u64(d.key as u64);
             h.u64(d.key_shift as u64);
             h.u64(d.key_lock as u64);
+            h.u64(d.key_synced as u64);
             h.f64(d.loop_in.unwrap_or(-1.0));
             h.f64(d.loop_out.unwrap_or(-1.0));
             h.u64(d.looping as u64);
@@ -3630,8 +3755,8 @@ mod tests {
         b.go(1.0, Action::KeyLock { deck: 1, on: false });
         b.tempo(1, 2f64.powf(1.0 / 12.0));
         assert_eq!(b.s.key_match(0), Some(0), "C minor");
-        // It's a one-off: later changes don't follow, and neither SYNC nor
-        // SYNC off touches it.
+        // A key shift by hand is a one-off: later changes don't follow, and
+        // neither SYNC nor SYNC off touches it (key sync is what follows).
         b.go(
             1.0,
             Action::KeyShift {
@@ -3668,6 +3793,244 @@ mod tests {
         let mut b = Booth::new([0.0; 4]);
         b.go(0.0, grid_load(0, 1, 120.0, 0.0));
         assert_eq!((b.s.key_target(0), b.s.key_match(0)), (None, None));
+    }
+
+    /// A track in `key` on each deck, with a beatgrid if `grid`.
+    fn keyed(b: &mut Booth, keys: [i8; DECKS], grid: bool) {
+        for (deck, key) in (0u8..).zip(keys) {
+            let load = Action::Load {
+                deck,
+                track: tid(deck + 1),
+                duration: 300.0,
+                cue: 0.0,
+                grid: BeatGrid::new(0.0, 120.0 + deck as f64)
+                    .filter(|_| grid)
+                    .map(Box::new),
+                key,
+            };
+            b.go(0.0, load);
+        }
+    }
+
+    /// Deck `d`'s key shift, key lock and key sync.
+    fn key_of(b: &Booth, d: usize) -> (i8, bool, bool) {
+        let st = &b.s.decks[d];
+        (st.key_shift, st.key_lock, st.key_synced)
+    }
+
+    #[test]
+    fn key_sync_keeps_matching_the_master() {
+        // C minor, A minor and D major on A, B and C; D is in an unknown key.
+        let mut b = Booth::new([0.0; 4]);
+        keyed(&mut b, [12, 21, 2, -1], true);
+        b.play(0);
+        let sync = |b: &mut Booth, deck: u8, on: bool| b.go(1.0, Action::KeySync { deck, on });
+        // Key lock goes on with it.
+        b.go(1.0, Action::KeyLock { deck: 1, on: false });
+        sync(&mut b, 1, true);
+        assert_eq!(key_of(&b, 1), (3, true, true), "A minor up to C minor");
+        // The master's key shift: D minor.
+        b.go(
+            1.0,
+            Action::KeyShift {
+                deck: 0,
+                semitones: 2,
+            },
+        );
+        assert_eq!(key_of(&b, 1), (5, true, true));
+        // Its tempo, with its key lock off: E flat minor.
+        b.go(1.0, Action::KeyLock { deck: 0, on: false });
+        assert_eq!(key_of(&b, 1).0, 5);
+        b.tempo(0, 2f64.powf(1.0 / 12.0));
+        assert_eq!(key_of(&b, 1).0, 6);
+        // Not a pitch bend or a nudge, which would take it to E minor.
+        b.go(
+            1.0,
+            Action::Bend {
+                deck: 0,
+                bend: 0.04,
+            },
+        );
+        assert_eq!(b.s.decks[0].sounding_key(), Some(16));
+        assert_eq!(key_of(&b, 1).0, 6);
+        b.go(0.1, Action::Bend { deck: 0, bend: 0.0 });
+        // Another master: D major, whose relative is B minor.
+        b.master(2);
+        assert_eq!(key_of(&b, 1), (2, true, true));
+        // A new track on the master hands it back to A, and B follows.
+        b.go(
+            1.0,
+            Action::Load {
+                deck: 2,
+                track: tid(9),
+                duration: 300.0,
+                cue: 0.0,
+                grid: BeatGrid::new(0.0, 122.0).map(Box::new),
+                key: 7,
+            },
+        );
+        assert_eq!(b.s.master, Some(0));
+        assert_eq!(key_of(&b, 1), (6, true, true));
+        // Made the master itself, it has nothing to follow: key sync ends,
+        // and it stays in its key.
+        b.master(1);
+        assert_eq!(key_of(&b, 1), (6, true, false));
+        assert_eq!(key_of(&b, 0), (2, false, false), "the old master");
+        b.master(0);
+        // The hand wins: a key shift ends key sync, and stays.
+        sync(&mut b, 1, true);
+        assert!(key_of(&b, 1).2);
+        b.go(
+            1.0,
+            Action::KeyShift {
+                deck: 1,
+                semitones: 1,
+            },
+        );
+        assert_eq!(key_of(&b, 1), (1, true, false));
+        b.go(
+            1.0,
+            Action::KeyShift {
+                deck: 0,
+                semitones: 0,
+            },
+        );
+        assert_eq!(key_of(&b, 1).0, 1);
+        // Released, it's back in its own key; key lock stays on.
+        sync(&mut b, 1, true);
+        assert_eq!(key_of(&b, 1), (4, true, true));
+        sync(&mut b, 1, false);
+        assert_eq!(key_of(&b, 1), (0, true, false));
+        // Key lock off ends it, in the key it's in.
+        sync(&mut b, 1, true);
+        b.go(1.0, Action::KeyLock { deck: 1, on: false });
+        assert_eq!(key_of(&b, 1), (4, false, false));
+        // A new track, or none, ends it too.
+        sync(&mut b, 1, true);
+        b.go(1.0, grid_load(1, 7, 124.0, 0.0));
+        assert_eq!(key_of(&b, 1), (0, true, false));
+        b.go(
+            1.0,
+            Action::Load {
+                deck: 1,
+                track: tid(2),
+                duration: 300.0,
+                cue: 0.0,
+                grid: BeatGrid::new(0.0, 121.0).map(Box::new),
+                key: 21,
+            },
+        );
+        sync(&mut b, 1, true);
+        b.go(1.0, Action::Eject { deck: 1 });
+        assert_eq!(key_of(&b, 1), (0, true, false));
+        // Nothing to match: the master itself, a deck whose key isn't known,
+        // or a master whose key isn't.
+        for d in [0, 3] {
+            let before = key_of(&b, d);
+            sync(&mut b, d as u8, true);
+            assert_eq!(key_of(&b, d), before, "deck {d}");
+        }
+        b.master(3);
+        sync(&mut b, 0, true);
+        assert_eq!(key_of(&b, 0), (0, false, false));
+        // Every booth agrees on it.
+        let mut on = b.s;
+        on.decks[1].key_synced = true;
+        assert_ne!(on.digest(), b.s.digest());
+    }
+
+    #[test]
+    fn key_sync_waits_when_its_deck_goes_away() {
+        // A minor on B follows C minor on A, the master; nothing else has a
+        // track.
+        let mut b = Booth::new([0.0; 4]);
+        keyed(&mut b, [12, 21, -1, -1], true);
+        b.go(0.0, Action::Eject { deck: 2 });
+        b.go(0.0, Action::Eject { deck: 3 });
+        b.play(0);
+        b.go(1.0, Action::KeySync { deck: 1, on: true });
+        assert_eq!(key_of(&b, 1), (3, true, true));
+        // A ejected: nothing to follow, so B stays as it is, synced.
+        b.pause(0);
+        b.go(1.0, Action::Eject { deck: 0 });
+        assert_eq!(b.s.key_target(1), None);
+        assert_eq!(key_of(&b, 1), (3, true, true));
+        // A track in E minor comes: B follows it.
+        b.go(
+            1.0,
+            Action::Load {
+                deck: 0,
+                track: tid(5),
+                duration: 300.0,
+                cue: 0.0,
+                grid: None,
+                key: 16,
+            },
+        );
+        assert_eq!(key_of(&b, 1), (-5, true, true));
+    }
+
+    #[test]
+    fn key_sync_chains_settle_and_rings_hold() {
+        // C, G and D major, without beatgrids so nothing is the master. B and
+        // C play: A follows B, B follows C and C follows B.
+        let mut b = Booth::new([0.0; 4]);
+        keyed(&mut b, [0, 7, 2, -1], false);
+        b.go(0.0, Action::Eject { deck: 3 });
+        b.play(1);
+        b.play(2);
+        assert_eq!(b.s.master_deck(), None);
+        let targets: [Option<usize>; 4] = std::array::from_fn(|d| b.s.key_target(d));
+        assert_eq!(targets, [Some(1), Some(2), Some(1), Some(2)]);
+        let shifts = |b: &Booth| -> [i8; 3] { std::array::from_fn(|d| b.s.decks[d].key_shift) };
+        // B to D major, then A to B.
+        b.go(1.0, Action::KeySync { deck: 1, on: true });
+        b.go(1.0, Action::KeySync { deck: 0, on: true });
+        assert_eq!(shifts(&b), [2, -5, 0]);
+        // C moved: B and A follow it at once.
+        b.go(
+            1.0,
+            Action::KeyShift {
+                deck: 2,
+                semitones: 1,
+            },
+        );
+        assert_eq!(shifts(&b), [3, -4, 1]);
+        // C follows B now, which follows C: neither has anything else to
+        // follow, so they stay as they are, and so does A.
+        b.go(1.0, Action::KeySync { deck: 2, on: true });
+        assert!((0..3).all(|d| b.s.decks[d].key_synced));
+        assert_eq!(shifts(&b), [3, -4, 1]);
+        for i in 0..10 {
+            b.go(
+                0.5,
+                Action::Volume {
+                    deck: i % 3,
+                    v: 0.8,
+                },
+            );
+            assert_eq!(shifts(&b), [3, -4, 1]);
+        }
+        // B moved by hand: it leaves the ring, and C and A follow it.
+        b.go(
+            1.0,
+            Action::KeyShift {
+                deck: 1,
+                semitones: -2,
+            },
+        );
+        assert_eq!(shifts(&b), [5, -2, 3]);
+        assert_eq!(
+            (0..3).map(|d| b.s.decks[d].key_synced).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+        // A room state saved before key sync loads, without it.
+        let mut old: serde_json::Value = serde_json::to_value(b.s).unwrap();
+        for d in old["decks"].as_array_mut().unwrap() {
+            d.as_object_mut().unwrap().remove("key_synced");
+        }
+        let s: RoomState = serde_json::from_value(old).unwrap();
+        assert!(s.decks.iter().all(|d| !d.key_synced));
     }
 
     #[test]
