@@ -7,7 +7,7 @@ use tandem_core::audio::PEAK_BLOCK;
 use tandem_core::grid::{BeatGrid, Marker, MAX_MARKERS};
 use tandem_core::mapping::{beats_label, MidiEngine, Target};
 use tandem_core::model::{
-    Action, DeckState, FxKind, XfCurve, XfSide, BEAT_LOOPS, DECKS, FX_BEATS, HOT_CUES,
+    Action, DeckState, FxKind, SweepFx, XfCurve, XfSide, BEAT_LOOPS, DECKS, FX_BEATS, HOT_CUES,
 };
 use tandem_core::net::{LINK_QUIET, LINK_TIMEOUT, REJOIN_FOR};
 use tandem_core::session::{
@@ -1752,7 +1752,13 @@ impl TandemApp {
                 );
             } else {
                 ui.spacing_mut().item_spacing.y = 3.0;
-                ui.vertical_centered(|ui| ui.label(RichText::new("MIXER").strong()));
+                // The title, and the sweep FX buttons beside it.
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("MIXER").strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        self.sweep_buttons(ui, view, true)
+                    });
+                });
                 ui.columns(2, |cols| {
                     for (d, ui) in cols.iter_mut().enumerate() {
                         self.channel_strip(ui, d, view);
@@ -1827,15 +1833,23 @@ impl TandemApp {
                 } else {
                     (inner, outer - label_w)
                 };
+                let sweep = view.room.sweep_fx;
                 for (i, (knob, name)) in KNOBS.into_iter().enumerate() {
                     let y = block.top() + head_h + i as f32 * (row_h + 2.0) + row_h / 2.0;
-                    ui.painter().text(
-                        pos2(outer, y),
-                        align,
-                        name,
-                        egui::FontId::proportional(10.5),
-                        text,
-                    );
+                    if knob == Knob::Filter {
+                        // Its name opens the sweep FX buttons.
+                        let x = if d == 0 { outer } else { outer - label_w };
+                        let r = Rect::from_min_size(pos2(x, y - row_h / 2.0), vec2(label_w, row_h));
+                        self.sweep_name_button(ui, view, r, d);
+                    } else {
+                        ui.painter().text(
+                            pos2(outer, y),
+                            align,
+                            name,
+                            egui::FontId::proportional(10.5),
+                            text,
+                        );
+                    }
                     let cell = Rect::from_min_max(
                         pos2(slider_x.0, y - row_h / 2.0),
                         pos2(slider_x.1, y + row_h / 2.0),
@@ -1843,10 +1857,13 @@ impl TandemApp {
                     let mut v = knob.get(&view.room.decks[d]);
                     let resp = ui.put(cell, |ui: &mut egui::Ui| {
                         ui.spacing_mut().slider_width = cell.width() - 4.0;
-                        ui.add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false))
+                        ui.add_enabled(
+                            knob.works(sweep),
+                            egui::Slider::new(&mut v, 0.0..=1.0).show_value(false),
+                        )
                     });
-                    let resp =
-                        resp.on_hover_text(format!("Deck {} {}", deck_letter(d), knob.tip()));
+                    let tip = format!("Deck {} {}", deck_letter(d), knob.tip(sweep));
+                    let resp = resp.on_hover_text(&tip).on_disabled_hover_text(tip);
                     self.knob_moved(d, knob, v, &resp);
                 }
             }
@@ -2045,15 +2062,25 @@ impl TandemApp {
                     .color(DECK_COLORS[d]),
             );
             ui.spacing_mut().slider_width = 70.0;
+            let sweep = view.room.sweep_fx;
             for (knob, name) in KNOBS {
                 let mut v = knob.get(&st);
+                let tip = knob.tip(sweep);
+                let name = RichText::new(knob.name(name, sweep));
+                let name = match (knob, sweep) {
+                    (Knob::Filter, Some(SweepFx::Filter)) => name,
+                    (Knob::Filter, Some(_)) => name.color(AMBER),
+                    _ => name,
+                };
                 let r = ui
-                    .add(
+                    .add_enabled(
+                        knob.works(sweep),
                         egui::Slider::new(&mut v, 0.0..=1.0)
                             .show_value(false)
                             .text(name),
                     )
-                    .on_hover_text(knob.tip());
+                    .on_hover_text(&tip)
+                    .on_disabled_hover_text(tip);
                 self.knob_moved(d, knob, v, &r);
             }
             ui.horizontal(|ui| {
@@ -2090,24 +2117,35 @@ impl TandemApp {
                 DECK_COLORS[d],
             );
         }
+        let sweep = view.room.sweep_fx;
         for (knob, name) in KNOBS {
             let r = row(ui, 17.0);
-            ui.painter().text(
-                pos2(r.left(), r.center().y),
-                egui::Align2::LEFT_CENTER,
-                name,
-                egui::FontId::proportional(10.5),
-                ui.visuals().text_color(),
-            );
+            if knob == Knob::Filter {
+                // Its name opens the sweep FX buttons.
+                let at = Rect::from_min_size(r.min, vec2(label_w + 2.0, r.height()));
+                self.sweep_name_button(ui, view, at, 0);
+            } else {
+                ui.painter().text(
+                    pos2(r.left(), r.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    name,
+                    egui::FontId::proportional(10.5),
+                    ui.visuals().text_color(),
+                );
+            }
             for (i, &d) in MIXER_ORDER.iter().enumerate() {
                 let mut v = knob.get(&view.room.decks[d]);
                 let cell =
                     Rect::from_center_size(pos2(x[i], r.center().y), vec2(col_w - 8.0, r.height()));
                 let resp = ui.put(cell, |ui: &mut egui::Ui| {
                     ui.spacing_mut().slider_width = col_w - 10.0;
-                    ui.add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false))
+                    ui.add_enabled(
+                        knob.works(sweep),
+                        egui::Slider::new(&mut v, 0.0..=1.0).show_value(false),
+                    )
                 });
-                let resp = resp.on_hover_text(format!("Deck {} {}", deck_letter(d), knob.tip()));
+                let tip = format!("Deck {} {}", deck_letter(d), knob.tip(sweep));
+                let resp = resp.on_hover_text(&tip).on_disabled_hover_text(tip);
                 self.knob_moved(d, knob, v, &resp);
             }
         }
@@ -2176,6 +2214,108 @@ impl TandemApp {
                 });
             }
         }
+    }
+
+    /// The sweep FX buttons: what every channel's FILTER knob works, one
+    /// choice for the whole mixer (part of the room). The chosen one again
+    /// turns sweep FX off. `right_to_left`: for a layout that fills from the
+    /// right. Returns whether one was clicked.
+    fn sweep_buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &SessionView,
+        right_to_left: bool,
+    ) -> bool {
+        let cur = view.room.sweep_fx;
+        let on_fill = ui.visuals().selection.bg_fill;
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.spacing_mut().button_padding = vec2(3.0, 0.0);
+        let mut order = SweepFx::ALL;
+        if right_to_left {
+            order.reverse();
+        }
+        let mut clicked = false;
+        for kind in order {
+            let on = cur == Some(kind);
+            let mut tip = format!("{SWEEP_TIP}\n\n{}", kind.about());
+            if on {
+                tip.push_str("\n\nClick again to turn sweep FX off: the knobs then do nothing.");
+            }
+            if view.link.linked() {
+                tip.push_str("\n\nPart of the room: it changes for everyone in the room.");
+            }
+            let r = ui
+                .add(
+                    egui::Button::new(RichText::new(kind.label()).small().strong())
+                        .small()
+                        .fill(if on { on_fill } else { Color32::from_gray(38) })
+                        .min_size(vec2(0.0, 15.0)),
+                )
+                .on_hover_text(tip);
+            if r.clicked() {
+                self.pending.push(Action::SweepFx {
+                    kind: (!on).then_some(kind),
+                });
+                clicked = true;
+            }
+        }
+        clicked
+    }
+
+    /// The FILTER knobs' name, in `rect`, for a mixer with no room for the
+    /// sweep FX buttons in a row: it says what the knobs work, and a click
+    /// opens the buttons. `n` tells two of them apart.
+    fn sweep_name_button(&mut self, ui: &mut egui::Ui, view: &SessionView, rect: Rect, n: usize) {
+        let cur = view.room.sweep_fx;
+        let text = RichText::new(sweep_name(cur)).size(9.5).strong();
+        let text = match cur {
+            Some(SweepFx::Filter) => text,
+            Some(_) => text.color(AMBER),
+            None => text.weak(),
+        };
+        let r = ui
+            .scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    ui.spacing_mut().button_padding = vec2(1.0, 0.0);
+                    ui.add(
+                        egui::Button::new(text)
+                            .small()
+                            .fill(Color32::from_gray(38))
+                            .min_size(vec2(rect.width(), 15.0)),
+                    )
+                },
+            )
+            .inner;
+        let id = ui.make_persistent_id(("sweep-fx", n));
+        let r = r.on_hover_text(match cur {
+            Some(k) => format!("{SWEEP_TIP}\n\n{}\n\nClick to choose another.", k.about()),
+            None => format!(
+                "{SWEEP_TIP}\n\nSweep FX are off: the knobs do nothing. Click to choose one."
+            ),
+        });
+        if r.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(id));
+        }
+        egui::popup_below_widget(
+            ui,
+            id,
+            &r,
+            egui::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                ui.set_min_width(230.0);
+                ui.label(RichText::new("SWEEP FX").strong());
+                ui.label(RichText::new(SWEEP_TIP).small().weak());
+                let picked = ui
+                    .horizontal(|ui| self.sweep_buttons(ui, view, false))
+                    .inner;
+                if picked {
+                    ui.memory_mut(|m| m.close_popup());
+                }
+            },
+        );
     }
 
     /// A knob (slider) that was moved, or double-clicked back to centre.
@@ -2367,11 +2507,12 @@ impl LevelKnobs {
 }
 
 /// The knobs on a mixer channel, top to bottom.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Knob {
     Trim,
     /// EQ band: 0 low, 1 mid, 2 high.
     Eq(u8),
+    /// The filter, or the sweep FX it works instead (see [`SweepFx`]).
     Filter,
 }
 
@@ -2392,12 +2533,40 @@ impl Knob {
         }
     }
 
-    fn tip(self) -> &'static str {
+    /// Its name on the mixer: the FILTER knob is named after the sweep FX
+    /// it works.
+    fn name(self, base: &'static str, sweep: Option<SweepFx>) -> &'static str {
         match self {
-            Knob::Filter => "Left: low-pass. Right: high-pass. Double-click to reset.",
-            _ => "Double-click to reset",
+            Knob::Filter => sweep_name(sweep),
+            _ => base,
         }
     }
+
+    fn tip(self, sweep: Option<SweepFx>) -> String {
+        match (self, sweep) {
+            (Knob::Filter, Some(k)) => format!("{} Double-click to reset.", k.about()),
+            (Knob::Filter, None) => {
+                "Sweep FX are off: this knob does nothing. Choose FILTER, ECHO, NOISE or WASH OUT to use it."
+                    .into()
+            }
+            _ => "Double-click to reset".into(),
+        }
+    }
+
+    /// Whether turning it does anything: the FILTER knob does nothing while
+    /// sweep FX are off.
+    fn works(self, sweep: Option<SweepFx>) -> bool {
+        self != Knob::Filter || sweep.is_some()
+    }
+}
+
+/// What the sweep FX buttons are.
+const SWEEP_TIP: &str =
+    "Sweep FX: what every channel's knob under LOW works, for the whole mixer: the filter, or an effect. One at a time.";
+
+/// The FILTER knobs' name: the sweep FX they work, or OFF.
+fn sweep_name(sweep: Option<SweepFx>) -> &'static str {
+    sweep.map_or("OFF", |k| k.short())
 }
 
 /// Deck letters in their colours (the decks on one side of the crossfader).

@@ -16,7 +16,7 @@ use eframe::egui::{
     self, pos2, vec2, Align, Color32, Layout, Margin, Rect, RichText, Sense, Stroke,
 };
 use tandem_core::mapping::beats_label;
-use tandem_core::model::{DeckState, XfSide, DECKS};
+use tandem_core::model::{DeckState, SweepFx, XfSide, DECKS};
 use tandem_core::session::{deck_letter, BroadcastView};
 
 const BG: Color32 = Color32::from_gray(10);
@@ -319,14 +319,22 @@ fn mixer(ui: &mut egui::Ui, b: &BroadcastView, meters: &MeterView, four: bool) {
             .shrink2(vec2(3.0, 0.0));
         let fader = ui
             .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                channel(ui, d, &b.room.decks[d], !four, b.room.xf_assign[d])
+                channel(
+                    ui,
+                    d,
+                    &b.room.decks[d],
+                    !four,
+                    b.room.xf_assign[d],
+                    b.room.sweep_fx,
+                )
             })
             .inner;
         faders.push(fader);
     }
     let p = ui.painter();
     if four {
-        for (k, label) in KNOB_LABELS.iter().chain(["FX"].iter()).enumerate() {
+        let labels = knob_labels(b.room.sweep_fx);
+        for (k, label) in labels.iter().chain(["FX"].iter()).enumerate() {
             let y = area.top() + 7.0 + k as f32 * 18.0;
             p.text(
                 pos2(area.left(), y),
@@ -355,15 +363,33 @@ fn mixer(ui: &mut egui::Ui, b: &BroadcastView, meters: &MeterView, four: bool) {
     crossfader(ui, b, order);
 }
 
-const KNOB_LABELS: [&str; 4] = ["HI", "MID", "LOW", "FLT"];
+/// The knobs' names: the last is the filter knob's, named after the sweep
+/// FX it works.
+fn knob_labels(sweep: Option<SweepFx>) -> [&'static str; 4] {
+    let last = match sweep {
+        Some(SweepFx::Filter) => "FLT",
+        Some(SweepFx::Echo) => "ECHO",
+        Some(SweepFx::Noise) => "NOIS",
+        Some(SweepFx::WashOut) => "WASH",
+        None => "OFF",
+    };
+    ["HI", "MID", "LOW", last]
+}
 
 /// One channel's knobs and fader (with its crossfader side under it while
 /// it's off its usual side). Returns the fader's track.
-fn channel(ui: &mut egui::Ui, d: usize, st: &DeckState, labels: bool, side: XfSide) -> Rect {
+fn channel(
+    ui: &mut egui::Ui,
+    d: usize,
+    st: &DeckState,
+    labels: bool,
+    side: XfSide,
+    sweep: Option<SweepFx>,
+) -> Rect {
     let col = DECK_COLORS[d];
     ui.spacing_mut().item_spacing.y = 4.0;
     let values = [st.eq[2], st.eq[1], st.eq[0], st.filter];
-    for (label, v) in KNOB_LABELS.iter().zip(values) {
+    for (label, v) in knob_labels(sweep).iter().zip(values) {
         knob_bar(ui, labels.then_some(*label), v, col);
     }
     fx_names(ui, labels, st, col);

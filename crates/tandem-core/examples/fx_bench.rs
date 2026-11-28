@@ -1,15 +1,16 @@
 //! How much CPU the effects cost: render a lane at 48 kHz in 480-frame
 //! callbacks (10 ms, as a sound card asks for them) with deck A playing,
 //! first with every effect off, then with one echo, reverb or phaser on,
-//! then with all twelve slots on, and compare with real time. Each figure
-//! is the best of several runs, as a percentage of one core per lane.
+//! then with all twelve slots on, then with each sweep FX chosen, its knob
+//! in the middle and turned, and compare with real time. Each figure is the
+//! best of several runs, as a percentage of one core per lane.
 //!
 //! `cargo run --release -p tandem-core --example fx_bench`
 use std::sync::Arc;
 use std::time::Instant;
 use tandem_core::audio::{test_signal, TrackAudio};
 use tandem_core::grid::BeatGrid;
-use tandem_core::model::{Action, Event, FxKind, Timeline, TrackId, DECKS, FX_SLOTS};
+use tandem_core::model::{Action, Event, FxKind, SweepFx, Timeline, TrackId, DECKS, FX_SLOTS};
 use tandem_core::render::{AudioSnapshot, Lane, LaneKind, LocalParams};
 
 const SR: f64 = 48_000.0;
@@ -54,6 +55,28 @@ fn main() {
     .chain(std::iter::once((
         "all twelve slots on (echo, reverb, phaser on every deck)".to_string(),
         timeline(&audio, &all),
+    )))
+    .chain(
+        [
+            None,
+            Some(SweepFx::Echo),
+            Some(SweepFx::Noise),
+            Some(SweepFx::WashOut),
+        ]
+        .into_iter()
+        .flat_map(|kind| {
+            let name = kind.map_or("sweep FX off", |k| k.label());
+            [(0.5, "in the middle"), (0.1, "turned")].map(|(knob, how)| {
+                (
+                    format!("{name} chosen, deck A's knob {how}"),
+                    sweep(timeline(&audio, &[]), kind, knob),
+                )
+            })
+        }),
+    )
+    .chain(std::iter::once((
+        "ECHO chosen, all four knobs turned".to_string(),
+        sweep_all(&audio),
     )))
     .collect();
     // Round by round, so every case sees the same machine; the best of each.
@@ -116,6 +139,24 @@ fn timeline(audio: &TrackAudio, on: &[(u8, u8, FxKind)]) -> Timeline {
             seq += 1;
             tl.insert(event(seq, a));
         }
+    }
+    tl
+}
+
+/// The timeline with sweep FX `kind` chosen and deck A's filter knob at
+/// `knob`.
+fn sweep(mut tl: Timeline, kind: Option<SweepFx>, knob: f32) -> Timeline {
+    tl.insert(event(50, Action::SweepFx { kind }));
+    tl.insert(event(51, Action::Filter { deck: 0, v: knob }));
+    tl
+}
+
+/// Echo chosen and every channel's knob turned: four echoes running (on
+/// silence, but for deck A's).
+fn sweep_all(audio: &TrackAudio) -> Timeline {
+    let mut tl = sweep(timeline(audio, &[]), Some(SweepFx::Echo), 0.1);
+    for deck in 1..DECKS as u8 {
+        tl.insert(event(70 + deck as u64, Action::Filter { deck, v: 0.9 }));
     }
     tl
 }
