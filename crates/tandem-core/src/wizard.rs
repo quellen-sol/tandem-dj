@@ -2736,14 +2736,18 @@ mod tests {
     /// The SC Live 4 as it really is: its DECK buttons change nothing it
     /// sends, so decks C and D take turns with A and B on the same
     /// controls, and its mixer has four channels. Its jog wheels count, as
-    /// Traktor's mapping has it. (The setup doesn't ask for its KEY LOCK.)
+    /// Traktor's mapping has it.
     fn sc_live_4_on_four_decks() -> Mapping {
         let mut m = builtin_preset("SC LIVE 4").unwrap();
+        // (The setup doesn't ask for KEY LOCK or the Sweep FX buttons:
+        // Learn maps them.)
         m.bindings.retain(|b| {
             !b.rel.is_position()
                 && !matches!(
                     b.target,
-                    Target::KeyLockOrSync { .. } | Target::KeySyncOff { .. }
+                    Target::KeyLockOrSync { .. }
+                        | Target::KeySyncOff { .. }
+                        | Target::SweepFx { .. }
                 )
         });
         m

@@ -11,6 +11,7 @@
 //! * [`render`] — turns a timeline into audio for one output ("lane"),
 //!   including the delayed broadcast lane.
 //! * [`fx`] — effects (echo, reverb, phaser) after each deck's fader.
+//! * [`sweep`] — sweep FX (echo, noise, wash out) on the filter knobs.
 //! * [`meter`] — channel and master level meters, measured by the live lane.
 //! * [`spin`] — a record let go mid-spin running on and slowing down.
 //! * [`grid`] — beatgrids: markers, bars, and the edits a DJ can make.
@@ -44,6 +45,7 @@ pub mod serato;
 pub mod session;
 pub mod spin;
 pub mod stretch;
+pub mod sweep;
 pub mod terms;
 pub mod time;
 pub mod wheel;

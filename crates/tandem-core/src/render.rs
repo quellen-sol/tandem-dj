@@ -18,8 +18,9 @@
 use crate::audio::TrackAudio;
 use crate::fx::FxChain;
 use crate::meter::{Ballistics, LevelMeters, Levels};
-use crate::model::{DeckState, RoomState, Timeline, TrackId, XfCurve, XfSide, DECKS};
+use crate::model::{DeckState, RoomState, SweepFx, Timeline, TrackId, XfCurve, XfSide, DECKS};
 use crate::stretch::Stretcher;
+use crate::sweep::Sweep;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::Arc;
 
@@ -718,6 +719,15 @@ impl DjFilter {
         self.hp.set(false, hp_fc, sr, q);
     }
 
+    /// Forget what's going through it, for when it stops running: it
+    /// starts again from silence, at its own level.
+    fn clear(&mut self) {
+        for b in [&mut self.lp, &mut self.hp] {
+            (b.z1, b.z2) = ([0.0; 2], [0.0; 2]);
+        }
+        self.gain = self.gain_target;
+    }
+
     #[inline]
     fn run(&mut self, x: [f32; 2]) -> [f32; 2] {
         self.gain += (self.gain_target - self.gain) * self.smooth;
@@ -728,6 +738,105 @@ impl DjFilter {
         let y = self.lp.run(x);
         let y = self.hp.run(y);
         [y[0] * self.gain, y[1] * self.gain]
+    }
+}
+
+/// Choosing another sweep FX crossfades the filter's sound and the other
+/// one's over this long.
+const KNOB_FX_FADE_S: f64 = 0.010;
+
+/// What a channel's filter knob works: the filter, or another sweep FX
+/// (see [`SweepFx`] and `sweep.rs`), for the whole mixer. While the filter
+/// is chosen and no echo rings, it's exactly the filter as it always was;
+/// while another is and its knob is in the middle, exactly the channel's
+/// own sound. A new choice crossfades over [`KNOB_FX_FADE_S`], and an echo
+/// that was going rings out on top of whatever comes next.
+struct KnobFx {
+    filter: DjFilter,
+    sweep: Sweep,
+    /// How much of the filter's sound is heard: 1 while it's chosen, 0
+    /// otherwise.
+    mix: f32,
+    mix_target: f32,
+    mix_step: f32,
+    /// The filter has been cleared since it last ran (it doesn't run
+    /// while another sweep FX is chosen).
+    cold: bool,
+}
+
+impl KnobFx {
+    fn new(sr: f64, deck: usize) -> Self {
+        Self {
+            filter: DjFilter::new(sr),
+            sweep: Sweep::new(sr, deck),
+            mix: 1.0,
+            mix_target: 1.0,
+            mix_step: (1.0 / (KNOB_FX_FADE_S * sr)) as f32,
+            cold: false,
+        }
+    }
+
+    /// Ready it for a block heard at shared time `ts` (`prime`: the lane's
+    /// first, which starts where the room is).
+    fn prepare(&mut self, state: &RoomState, d: usize, ts: i64, sr: f64, prime: bool) {
+        let st = &state.decks[d];
+        self.filter.update(st.filter, sr);
+        self.mix_target = if state.sweep_fx == Some(SweepFx::Filter) {
+            1.0
+        } else {
+            0.0
+        };
+        if prime {
+            self.mix = self.mix_target;
+        }
+        self.sweep.prepare(state.sweep_fx, st, ts, prime);
+    }
+
+    #[inline]
+    fn run(&mut self, x: [f32; 2]) -> [f32; 2] {
+        let busy = self.sweep.busy();
+        if !busy && self.mix == self.mix_target {
+            if self.mix == 1.0 {
+                return self.filter.run(x);
+            }
+            if self.mix == 0.0 {
+                return x;
+            }
+        }
+        if self.mix < self.mix_target {
+            self.mix = (self.mix + self.mix_step).min(self.mix_target);
+        } else if self.mix > self.mix_target {
+            self.mix = (self.mix - self.mix_step).max(self.mix_target);
+        }
+        let (g, wet) = if busy {
+            self.sweep.run(x)
+        } else {
+            (1.0, [0.0; 2])
+        };
+        let own = [x[0] * g, x[1] * g];
+        let m = self.mix;
+        let y = if m > 0.0 {
+            self.cold = false;
+            let f = self.filter.run(x);
+            if m >= 1.0 {
+                f
+            } else {
+                [own[0] + (f[0] - own[0]) * m, own[1] + (f[1] - own[1]) * m]
+            }
+        } else {
+            own
+        };
+        [y[0] + wet[0], y[1] + wet[1]]
+    }
+
+    /// After a block: an echo that has rung out goes idle, and a filter
+    /// that has been faded out stops.
+    fn settle(&mut self) {
+        self.sweep.settle();
+        if self.mix == 0.0 && self.mix_target == 0.0 && !self.cold {
+            self.filter.clear();
+            self.cold = true;
+        }
     }
 }
 
@@ -818,11 +927,15 @@ const FILTER_KILL: f32 = 0.01;
 ///
 /// The filter counts by its fade at the ends of its travel, and as silence
 /// within [`FILTER_KILL`] of either end. Its sweep alone is left out: short
-/// of the fade, it still lets the bass or the hats through.
+/// of the fade, it still lets the bass or the hats through. Only while the
+/// knob works the filter: the other sweep FX never make a deck silent (at
+/// Wash Out's ends the track is gone, but its echo is heard).
 pub fn master_gain(state: &RoomState, d: usize) -> f32 {
     let st = &state.decks[d];
     let k = st.filter;
-    let filter = if k <= FILTER_KILL || k >= 1.0 - FILTER_KILL {
+    let filter = if state.sweep_fx != Some(SweepFx::Filter) {
+        1.0
+    } else if k <= FILTER_KILL || k >= 1.0 - FILTER_KILL {
         0.0
     } else {
         filter_edge_gain(k)
@@ -851,7 +964,8 @@ pub struct Lane {
     sr: f64,
     players: [Player; DECKS],
     iso: [Isolator; DECKS],
-    filt: [DjFilter; DECKS],
+    /// Each channel's filter, or the sweep FX its knob works instead.
+    knob: [KnobFx; DECKS],
     /// Each deck's effects, after its fader and the crossfader.
     fx: [FxChain; DECKS],
     deck_buf: [[[f32; 2]; SUB]; DECKS],
@@ -876,7 +990,7 @@ impl Lane {
             sr: sample_rate,
             players: std::array::from_fn(|_| Player::new(sample_rate)),
             iso: std::array::from_fn(|_| Isolator::new(sample_rate)),
-            filt: std::array::from_fn(|_| DjFilter::new(sample_rate)),
+            knob: std::array::from_fn(|d| KnobFx::new(sample_rate, d)),
             fx: std::array::from_fn(|_| FxChain::new(sample_rate)),
             deck_buf: [[[0.0; 2]; SUB]; DECKS],
             vol: [0.0; DECKS],
@@ -932,7 +1046,7 @@ impl Lane {
                 self.primed = true;
             }
             for d in 0..DECKS {
-                self.filt[d].update(state.decks[d].filter, self.sr);
+                self.knob[d].prepare(&state, d, ts, self.sr, first);
                 self.fx[d].prepare(&state.decks[d], ts, n, first);
             }
             let mut peaks = Levels::default();
@@ -948,7 +1062,7 @@ impl Lane {
                     let x = self.deck_buf[d][i];
                     let x = [x[0] * self.trim[d], x[1] * self.trim[d]];
                     let s = self.iso[d].process(x, self.eqg[d]);
-                    let s = self.filt[d].run(s);
+                    let s = self.knob[d].run(s);
                     if metering {
                         let p = &mut peaks.channels[d];
                         *p = p.max(s[0].abs()).max(s[1].abs());
@@ -995,6 +1109,9 @@ impl Lane {
             }
             for chain in &mut self.fx {
                 chain.settle();
+            }
+            for k in &mut self.knob {
+                k.settle();
             }
             f += n;
         }
@@ -2486,5 +2603,212 @@ mod tests {
             t_true += 10_000.0;
         }
         assert!(last > 0);
+    }
+
+    /// `input` through a channel's knob FX at 48 kHz in 64-frame blocks,
+    /// with the room as `at` has it at each block (deck 0 is the channel).
+    fn knob_fx(input: &[[f32; 2]], at: impl Fn(i64) -> RoomState) -> Vec<[f32; 2]> {
+        let sr = 48_000.0;
+        let mut k = KnobFx::new(sr, 0);
+        let mut out = Vec::with_capacity(input.len());
+        for (b, block) in input.chunks(64).enumerate() {
+            let ts = ((b * 64) as f64 * 1e6 / sr) as i64;
+            k.prepare(&at(ts), 0, ts, sr, b == 0);
+            out.extend(block.iter().map(|x| k.run(*x)));
+            k.settle();
+        }
+        out
+    }
+
+    /// A room with deck A playing a track on a 120 BPM grid, its filter
+    /// knob at `knob` and the sweep FX `kind`.
+    fn sweep_room(kind: Option<SweepFx>, knob: f32) -> RoomState {
+        let mut s = RoomState {
+            sweep_fx: kind,
+            crossfader: 0.0,
+            ..RoomState::default()
+        };
+        let d = &mut s.decks[0];
+        d.track = Some(TrackId([1; 32]));
+        d.duration = 600.0;
+        d.playing = true;
+        d.grid = crate::grid::BeatGrid::new(0.0, 120.0);
+        d.filter = knob;
+        s
+    }
+
+    fn tone(frames: usize, hz: f64) -> Vec<[f32; 2]> {
+        (0..frames)
+            .map(|i| {
+                let v = (i as f64 * 2.0 * std::f64::consts::PI * hz / 48_000.0).sin() as f32;
+                [v * 0.5, v * 0.5]
+            })
+            .collect()
+    }
+
+    /// With the filter chosen (as every room starts), the knob is exactly
+    /// the filter it always was, bit for bit, wherever it's turned.
+    #[test]
+    fn the_filter_is_exactly_the_filter_it_was() {
+        let x = tone(48_000 * 3, 330.0);
+        let knob = |t: i64| (t as f32 / 3e6).clamp(0.0, 1.0);
+        let got = knob_fx(&x, |t| sweep_room(Some(SweepFx::Filter), knob(t)));
+        let sr = 48_000.0;
+        let mut f = DjFilter::new(sr);
+        let mut want = Vec::new();
+        for (b, block) in x.chunks(64).enumerate() {
+            f.update(knob(((b * 64) as f64 * 1e6 / sr) as i64), sr);
+            want.extend(block.iter().map(|v| f.run(*v)));
+        }
+        assert_eq!(got, want);
+    }
+
+    /// With another sweep FX chosen and the knob in the middle (or a step
+    /// off it), or with sweep FX off whatever the knob, the channel is its
+    /// own sound exactly: nothing runs, not even the filter.
+    #[test]
+    fn the_middle_is_exactly_dry() {
+        let x = tone(48_000, 330.0);
+        for kind in [
+            None,
+            Some(SweepFx::Echo),
+            Some(SweepFx::Noise),
+            Some(SweepFx::WashOut),
+        ] {
+            for k in [0.5, 63.0 / 127.0, 64.0 / 127.0] {
+                assert_eq!(knob_fx(&x, |_| sweep_room(kind, k)), x, "{kind:?} {k}");
+            }
+        }
+        for k in [0.0, 0.2, 1.0] {
+            assert_eq!(knob_fx(&x, |_| sweep_room(None, k)), x, "off at {k}");
+        }
+    }
+
+    /// A new choice crossfades over 10 ms, and an echo that was going rings
+    /// out on top of what comes next: never a click. (The knob only jumps
+    /// while the filter isn't heard: the filter's own sweep is as it was.)
+    #[test]
+    fn choosing_another_sweep_fx_never_clicks() {
+        let hz = 110.0;
+        let x = tone(48_000 * 14, hz);
+        // The filter low down, sweep FX off (the track comes back), wash
+        // out all the way (the track goes), the filter at its end (silent,
+        // with the wash out's echo ringing on), echo all the way left then
+        // right, and off.
+        let at = |t: i64| {
+            let (kind, k) = match t / 500_000 {
+                0 => (Some(SweepFx::Filter), 0.2),
+                1 => (None, 0.2),
+                2 => (None, 0.0),
+                3 => (Some(SweepFx::WashOut), 0.0),
+                4 => (Some(SweepFx::Filter), 0.0),
+                5 => (Some(SweepFx::Echo), 0.0),
+                6 => (Some(SweepFx::Echo), 1.0),
+                _ => (None, 1.0),
+            };
+            sweep_room(kind, k)
+        };
+        let y = knob_fx(&x, at);
+        let w = 2.0 * std::f64::consts::PI * hz / 48_000.0;
+        let period = (48_000.0 / hz) as usize;
+        let peak = |s: &[[f32; 2]]| s.iter().fold(0.0f32, |m, f| m.max(f[0].abs()));
+        for i in 1..y.len() {
+            let local = peak(&y[i.saturating_sub(period)..(i + period).min(y.len())]) as f64;
+            let step = (y[i][0] - y[i - 1][0]).abs() as f64;
+            // A 10 ms fade adds 1/480 of the level a frame at most.
+            assert!(
+                step <= local * (w + 1.0 / 480.0) * 1.05 + 1e-4,
+                "click at {i}: {step} ({local})"
+            );
+        }
+        // The wash out's echo rang on over the silent filter.
+        let s = 2 * 48_000;
+        assert!(peak(&y[s + 2_000..s + 20_000]) > 0.05);
+        // Off at the end, and once it has rung out, the track itself.
+        let end = x.len() - 4_800..x.len();
+        assert_eq!(y[end.clone()], x[end]);
+    }
+
+    /// The sweep FX are in the channel, before the fader: the headphone cue
+    /// hears them, and the channel fader takes them away with the track.
+    #[test]
+    fn the_headphone_cue_hears_the_sweep_fx() {
+        let (mut tl, a) = playing_tone();
+        tl.insert(fx_ev(
+            0,
+            1,
+            Action::SweepFx {
+                kind: Some(SweepFx::Echo),
+            },
+        ));
+        tl.insert(fx_ev(0, 2, Action::Filter { deck: 0, v: 1.0 }));
+        tl.insert(fx_ev(0, 3, Action::Volume { deck: 0, v: 0.0 }));
+        let (plain, _) = playing_tone();
+        let mut plain = plain;
+        plain.insert(fx_ev(0, 3, Action::Volume { deck: 0, v: 0.0 }));
+        let phones = |tl: Timeline| {
+            let mut snap = snap_with(tl, a.clone());
+            snap.local.pfl[0] = true;
+            let mut lane = Lane::new(48_000.0, 0, LaneKind::Live);
+            let n = 48_000 * 2;
+            let (mut m, mut c) = (vec![0.0; n * 2], vec![0.0; n * 2]);
+            lane.render(&snap, 0, &mut m, &mut c);
+            assert!(m.iter().all(|v| v.abs() < 1e-3), "the fader is down");
+            c
+        };
+        let (echo, dry) = (phones(tl), phones(plain));
+        // Between the test track's kicks (every 0.5 s), the echo is heard:
+        // at 1 beat it lands on the kicks, so look just after them.
+        let rms = |c: &[f32]| {
+            (c.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / c.len() as f64).sqrt()
+        };
+        assert!(rms(&echo[96_000..]) > 1.2 * rms(&dry[96_000..]));
+    }
+
+    /// The live lane and the broadcast lane hear the same sweep FX, noise
+    /// and all.
+    #[test]
+    fn two_lanes_hear_the_same_sweep_fx() {
+        let (mut tl, a) = playing_tone();
+        let moves = [
+            Action::SweepFx {
+                kind: Some(SweepFx::Noise),
+            },
+            Action::Filter { deck: 0, v: 0.1 },
+            Action::SweepFx {
+                kind: Some(SweepFx::Echo),
+            },
+            Action::Filter { deck: 0, v: 0.9 },
+            Action::SweepFx {
+                kind: Some(SweepFx::WashOut),
+            },
+            Action::SweepFx { kind: None },
+        ];
+        for (i, m) in moves.into_iter().enumerate() {
+            tl.insert(fx_ev(200_000 * (i as i64 + 1), i as u64 + 1, m));
+        }
+        let snap = snap_with(tl, a);
+        let live = master(&snap, 0, 0, 2.0);
+        let late = master(&snap, 500_000, 500_000, 2.0);
+        assert_eq!(live, late);
+    }
+
+    /// Only the filter makes a deck silent at the ends of its knob: the
+    /// other sweep FX leave the track or its echo in the master.
+    #[test]
+    fn only_the_filter_counts_as_silent() {
+        for k in [0.0, 1.0] {
+            assert_eq!(master_gain(&sweep_room(Some(SweepFx::Filter), k), 0), 0.0);
+            for kind in [
+                None,
+                Some(SweepFx::Echo),
+                Some(SweepFx::Noise),
+                Some(SweepFx::WashOut),
+            ] {
+                let s = sweep_room(kind, k);
+                assert_eq!(master_gain(&s, 0), 1.0, "{kind:?} at {k}");
+                assert!(s.audible_in_master(0, 0), "{kind:?} at {k}");
+            }
+        }
     }
 }

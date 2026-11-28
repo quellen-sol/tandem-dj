@@ -678,6 +678,74 @@ fn default_xf_assign() -> [XfSide; DECKS] {
     std::array::from_fn(XfSide::default_for)
 }
 
+/// What every channel's filter knob works, like the Sweep FX buttons on a
+/// Denon SC Live 4: one for the whole mixer, part of the room (see
+/// [`RoomState::sweep_fx`]). The effects sit in the channel, where the
+/// filter is, before the fader (see `sweep.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SweepFx {
+    /// The filter: low-pass to the left, high-pass to the right.
+    Filter,
+    /// An echo on top of the sound: shorter to the left, longer to the
+    /// right, with more repeats the further it turns.
+    Echo,
+    /// Noise on top of the sound: pink to the left, white to the right.
+    Noise,
+    /// The sound fades into its own echo: 1 beat to the left, ½ beat to the
+    /// right. All the way, only the echo is left.
+    WashOut,
+}
+
+impl SweepFx {
+    /// In the order the buttons are, left to right.
+    pub const ALL: [SweepFx; 4] = [
+        SweepFx::Filter,
+        SweepFx::Echo,
+        SweepFx::Noise,
+        SweepFx::WashOut,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SweepFx::Filter => "FILTER",
+            SweepFx::Echo => "ECHO",
+            SweepFx::Noise => "NOISE",
+            SweepFx::WashOut => "WASH OUT",
+        }
+    }
+
+    /// Six letters at most, for narrow places.
+    pub fn short(self) -> &'static str {
+        match self {
+            SweepFx::Filter => "FILTER",
+            SweepFx::Echo => "ECHO",
+            SweepFx::Noise => "NOISE",
+            SweepFx::WashOut => "WASH",
+        }
+    }
+
+    /// What turning the knob does.
+    pub fn about(self) -> &'static str {
+        match self {
+            SweepFx::Filter => "Left: low-pass. Right: high-pass. All the way, the channel is silent.",
+            SweepFx::Echo => {
+                "Echo: left, shorter (½ to ¼ beat); right, longer (½ to 1 beat). The further it turns, the louder the echo and the more it repeats. Back in the middle, the echo rings out."
+            }
+            SweepFx::Noise => {
+                "Noise: left, pink (deeper); right, white (brighter). The further it turns, the louder, but always well under the music. Only while the deck plays."
+            }
+            SweepFx::WashOut => {
+                "Wash out: the track fades into its own echo, 1 beat to the left, ½ beat to the right. All the way, only the echo is left. Back in the middle, the echo rings out."
+            }
+        }
+    }
+}
+
+/// A new room's sweep FX: the filter, so the knobs do what they always did.
+fn default_sweep_fx() -> Option<SweepFx> {
+    Some(SweepFx::Filter)
+}
+
 /// Effect slots in a deck's bank. They run in series, 1 → 2 → 3.
 pub const FX_SLOTS: usize = 3;
 /// What a bank's BEATS steps through, in beats: 1/16 to 32, with ¾ (the
@@ -811,6 +879,11 @@ pub struct RoomState {
     /// stays the master until it has played, whatever else starts.
     #[serde(default)]
     pub master_picked: bool,
+    /// What every channel's filter knob works (None: sweep FX are off, and
+    /// the knobs do nothing). The filter until [`Action::SweepFx`] says
+    /// otherwise.
+    #[serde(default = "default_sweep_fx")]
+    pub sweep_fx: Option<SweepFx>,
 }
 
 impl Default for RoomState {
@@ -823,6 +896,7 @@ impl Default for RoomState {
             xf_assign: default_xf_assign(),
             master: None,
             master_picked: false,
+            sweep_fx: default_sweep_fx(),
         }
     }
 }
@@ -1017,6 +1091,13 @@ pub enum Action {
         deck: u8,
         v: f32,
     },
+    /// What every channel's filter knob works, for the whole mixer (None:
+    /// off, the knobs do nothing). A value, not a toggle, so late and
+    /// reordered moves come out the same everywhere. An echo that was
+    /// going rings out.
+    SweepFx {
+        kind: Option<SweepFx>,
+    },
     /// Put the channel on a side of the crossfader, or through it.
     XfAssign {
         deck: u8,
@@ -1107,7 +1188,7 @@ impl Action {
             | FxDepth { deck, .. }
             | FxSelect { deck, .. }
             | FxBeats { deck, .. } => Some(deck as usize),
-            Crossfader { .. } | CrossfaderCurve { .. } => None,
+            SweepFx { .. } | Crossfader { .. } | CrossfaderCurve { .. } => None,
         }
     }
 }
@@ -1213,8 +1294,8 @@ impl RoomState {
     /// [`render::SILENT_GAIN`](crate::render::SILENT_GAIN), −40 dB, by
     /// [`render::master_gain`](crate::render::master_gain). The channel
     /// fader at about 10% or below, the crossfader at the far end from the
-    /// deck, or the filter turned all the way, each make it silent. The headphone
-    /// cue doesn't count. A track can't be loaded onto a deck that's
+    /// deck, or the filter turned all the way (while the knobs work the
+    /// filter), each make it silent. The headphone cue doesn't count. A track can't be loaded onto a deck that's
     /// audible, nor ejected from it.
     pub fn audible_in_master(&self, x: usize, t: i64) -> bool {
         x < DECKS
@@ -1334,6 +1415,10 @@ impl RoomState {
         }
         if let Action::CrossfaderCurve { curve } = ev.action {
             self.xf_curve = curve;
+            return;
+        }
+        if let Action::SweepFx { kind } = ev.action {
+            self.sweep_fx = kind;
             return;
         }
         let Some(deck) = ev.action.deck() else { return };
@@ -2102,7 +2187,8 @@ impl RoomState {
             Action::FxBeats { beats, .. } => {
                 d.fx.beats = beats.min(FX_BEATS.len() as u8 - 1);
             }
-            Action::Crossfader { .. }
+            Action::SweepFx { .. }
+            | Action::Crossfader { .. }
             | Action::CrossfaderCurve { .. }
             | Action::XfAssign { .. }
             | Action::Sync { .. }
@@ -2195,6 +2281,7 @@ impl RoomState {
         }
         h.u64(self.master.map_or(u64::MAX, u64::from));
         h.u64(self.master_picked as u64);
+        h.u64(self.sweep_fx.map_or(u64::MAX, |k| k as u64));
         h.0
     }
 }
@@ -2378,6 +2465,7 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn ev(time: i64, origin: u64, seq: u64, action: Action) -> Event {
         Event {
@@ -2416,6 +2504,87 @@ mod tests {
         let json = serde_json::to_string(&tl).unwrap();
         let back: Timeline = serde_json::from_str(&json).unwrap();
         assert_eq!(back.latest(), after);
+    }
+
+    /// The sweep FX are one choice for the whole mixer, part of the room: the
+    /// filter to start with, a value every booth reaches whatever order the
+    /// moves arrive in, in the digest, and loaded as the filter from state
+    /// saved before there were sweep FX.
+    #[test]
+    fn sweep_fx_are_room_state() {
+        let mut tl = Timeline::new(0);
+        tl.insert(ev(1_000, 1, 1, Action::Filter { deck: 2, v: 0.1 }));
+        let before = tl.latest();
+        assert_eq!(before.sweep_fx, Some(SweepFx::Filter));
+        let pick = |kind| Action::SweepFx { kind };
+        tl.insert(ev(2_000, 2, 1, pick(Some(SweepFx::Echo))));
+        let after = tl.latest();
+        assert_eq!(after.sweep_fx, Some(SweepFx::Echo));
+        assert_eq!(tl.state_at(1_500).sweep_fx, Some(SweepFx::Filter));
+        // Nothing else changes, not even who touched a deck.
+        let mut same = after;
+        same.sweep_fx = before.sweep_fx;
+        assert_eq!(same, before);
+        assert_ne!(before.digest(), after.digest());
+        // Off is a state of its own.
+        tl.insert(ev(3_000, 1, 2, pick(None)));
+        let off = tl.latest();
+        assert_eq!(off.sweep_fx, None);
+        let digests: HashSet<u64> = [before, after, off].iter().map(|s| s.digest()).collect();
+        assert_eq!(digests.len(), 3);
+        // A move that arrives late lands at its own time: the latest wins
+        // on every booth.
+        let mut late = Timeline::new(0);
+        late.insert(ev(3_000, 1, 2, pick(None)));
+        late.insert(ev(1_000, 1, 1, Action::Filter { deck: 2, v: 0.1 }));
+        late.insert(ev(2_000, 2, 1, pick(Some(SweepFx::Echo))));
+        assert_eq!(late.latest().digest(), off.digest());
+        // Over the wire, and from before there were sweep FX.
+        let json = serde_json::to_string(&tl).unwrap();
+        let back: Timeline = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.latest(), off);
+        let mut old = serde_json::to_value(RoomState::default()).unwrap();
+        old.as_object_mut().unwrap().remove("sweep_fx");
+        let old: RoomState = serde_json::from_value(old).unwrap();
+        assert_eq!(old, RoomState::default());
+        assert_eq!(old.sweep_fx, Some(SweepFx::Filter));
+        assert_eq!(pick(None).deck(), None);
+    }
+
+    /// The load and eject rule counts the filter knob only while it's the
+    /// filter: an echo, noise or a wash out leaves the deck heard.
+    #[test]
+    fn only_the_filter_makes_a_deck_silent_for_loading() {
+        let t = 5_000_000;
+        for (kind, refused) in [
+            (Some(SweepFx::Filter), false),
+            (Some(SweepFx::Echo), true),
+            (Some(SweepFx::Noise), true),
+            (Some(SweepFx::WashOut), true),
+            (None, true),
+        ] {
+            let mut s = a_playing();
+            s.apply(&ev(1_000_000, 1, 10, Action::Filter { deck: 0, v: 0.0 }));
+            s.apply(&ev(1_000_000, 1, 11, Action::SweepFx { kind }));
+            assert_eq!(s.audible_in_master(0, t), refused, "{kind:?}");
+            assert_eq!(s.load_refusal(0, t).is_some(), refused);
+            // The model drops a load onto it in the same cases.
+            let track = s.decks[0].track;
+            s.apply(&ev(
+                t,
+                2,
+                1,
+                Action::Load {
+                    deck: 0,
+                    track: tid(9),
+                    duration: 60.0,
+                    cue: 0.0,
+                    grid: None,
+                    key: -1,
+                },
+            ));
+            assert_eq!(s.decks[0].track == track, refused, "{kind:?}");
+        }
     }
 
     #[test]

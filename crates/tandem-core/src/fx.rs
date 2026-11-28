@@ -27,7 +27,7 @@ const FADE_S: f64 = 0.010;
 /// Depth is smoothed over about this long, like the faders.
 const SMOOTH_S: f64 = 0.010;
 /// A tail this quiet is over (−120 dBFS).
-const QUIET: f32 = 1e-6;
+pub(crate) const QUIET: f32 = 1e-6;
 /// A value this small in a feedback path is flushed to zero. Denormals
 /// start at about 1e-38.
 const TINY: f32 = 1e-20;
@@ -78,7 +78,7 @@ const PHASER_HZ: (f64, f64) = (200.0, 4_000.0);
 const PHASER_FEEDBACK: f32 = 0.3;
 
 #[inline]
-fn flush(x: f32) -> f32 {
+pub(crate) fn flush(x: f32) -> f32 {
     if x.abs() < TINY {
         0.0
     } else {
@@ -87,7 +87,7 @@ fn flush(x: f32) -> f32 {
 }
 
 /// One-pole smoothing coefficient for a time constant of `s` seconds.
-fn smoothing(s: f64, sr: f64) -> f32 {
+pub(crate) fn smoothing(s: f64, sr: f64) -> f32 {
     (1.0 - (-1.0 / (s * sr)).exp()) as f32
 }
 
@@ -132,14 +132,14 @@ impl Fade {
 
 /// A smoothed parameter (depth).
 #[derive(Clone, Copy, Debug)]
-struct Smooth {
-    now: f32,
-    target: f32,
+pub(crate) struct Smooth {
+    pub(crate) now: f32,
+    pub(crate) target: f32,
     k: f32,
 }
 
 impl Smooth {
-    fn new(v: f32, sr: f64) -> Self {
+    pub(crate) fn new(v: f32, sr: f64) -> Self {
         Self {
             now: v,
             target: v,
@@ -148,10 +148,13 @@ impl Smooth {
     }
 
     #[inline]
-    fn next(&mut self) -> f32 {
+    pub(crate) fn next(&mut self) -> f32 {
         if self.now != self.target {
+            let was = self.now;
             self.now += (self.target - self.now) * self.k;
-            if (self.now - self.target).abs() < 1e-6 {
+            // Land exactly: close enough, or where steps this small no
+            // longer move it (near 1, within about 3e-5 at 48 kHz).
+            if (self.now - self.target).abs() < 1e-6 || self.now == was {
                 self.now = self.target;
             }
         }
@@ -175,10 +178,13 @@ struct Params {
     prime: bool,
 }
 
-/// Echo: the sound repeats every BEATS, each repeat a little quieter and
-/// duller. Depth sets the echoes' level (the dry sound stays at unity) and
-/// how long they go on: feedback rises from 0.35 to 0.7.
-struct Echo {
+/// A delay line for echoes: what's fed in comes out again a set time later,
+/// a little duller each time round (one-pole low-pass at
+/// [`ECHO_LOWPASS_HZ`], high-pass at [`ECHO_HIGHPASS_HZ`]), and what comes out
+/// is fed back. A new time crossfades in over [`ECHO_XFADE_S`]: no pitch
+/// glide, no click. Used by the FX bank's echo and by the sweep FX (see
+/// `sweep.rs`).
+pub(crate) struct EchoLine {
     /// The delay line, a frame per sample, written at `pos`.
     buf: Vec<[f32; 2]>,
     pos: usize,
@@ -197,16 +203,14 @@ struct Echo {
     lo: [f32; 2],
     lp_k: f32,
     hp_k: f32,
-    fade: Fade,
-    depth: Smooth,
     /// Frames in a row whose writes were all quiet.
     quiet: usize,
-    idle: bool,
     sr: f64,
 }
 
-impl Echo {
-    fn new(sr: f64) -> Self {
+impl EchoLine {
+    /// Allocates the whole line: [`ECHO_MAX_S`] long.
+    pub(crate) fn new(sr: f64) -> Self {
         let len = (ECHO_MAX_S * sr).ceil() as usize + 1;
         Self {
             buf: vec![[0.0; 2]; len],
@@ -221,10 +225,7 @@ impl Echo {
             lo: [0.0; 2],
             lp_k: one_pole(ECHO_LOWPASS_HZ, sr),
             hp_k: one_pole(ECHO_HIGHPASS_HZ, sr),
-            fade: Fade::new(sr),
-            depth: Smooth::new(0.5, sr),
             quiet: 0,
-            idle: true,
             sr,
         }
     }
@@ -239,21 +240,13 @@ impl Echo {
         d as usize
     }
 
-    fn prepare(&mut self, p: &Params) {
-        self.target = self.frames(p.beats_s);
-        if p.fed && self.idle {
-            self.idle = false;
-            self.depth.now = p.depth;
-        }
+    /// Echo every `beats_s` seconds from now on (halved until it fits).
+    /// With nothing in the line yet, at once; otherwise crossfaded.
+    pub(crate) fn set_time(&mut self, beats_s: f64) {
+        self.target = self.frames(beats_s);
         if self.written == 0 {
             // Nothing to crossfade from yet.
             (self.delay, self.next, self.xf) = (self.target, self.target, 0.0);
-        }
-        self.fade.target = if p.fed { 1.0 } else { 0.0 };
-        self.depth.target = p.depth;
-        if p.prime {
-            self.fade.now = self.fade.target;
-            self.depth.now = p.depth;
         }
     }
 
@@ -271,10 +264,10 @@ impl Echo {
         self.buf[i]
     }
 
+    /// What the line plays now. Call [`EchoLine::write`] after it, once a
+    /// frame.
     #[inline]
-    fn run(&mut self, x: [f32; 2]) -> [f32; 2] {
-        let f = self.fade.next();
-        let depth = self.depth.next();
+    pub(crate) fn read(&mut self) -> [f32; 2] {
         let mut e = self.tap(self.delay);
         if self.next != self.delay {
             let b = self.tap(self.next);
@@ -287,12 +280,18 @@ impl Echo {
         } else if self.target != self.delay {
             self.next = self.target;
         }
-        let fb = ECHO_FEEDBACK.0 + (ECHO_FEEDBACK.1 - ECHO_FEEDBACK.0) * depth;
+        e
+    }
+
+    /// Feed `input` in, with `e` (what [`EchoLine::read`] gave) fed back,
+    /// duller, at `fb`.
+    #[inline]
+    pub(crate) fn write(&mut self, input: [f32; 2], e: [f32; 2], fb: f32) {
         let mut w = [0.0; 2];
         for c in 0..2 {
             self.lp[c] = flush(self.lp[c] + (e[c] - self.lp[c]) * self.lp_k);
             self.lo[c] = flush(self.lo[c] + (self.lp[c] - self.lo[c]) * self.hp_k);
-            w[c] = flush(x[c] * f + (self.lp[c] - self.lo[c]) * fb);
+            w[c] = flush(input[c] + (self.lp[c] - self.lo[c]) * fb);
         }
         let len = self.buf.len();
         self.buf[self.pos] = w;
@@ -303,6 +302,70 @@ impl Echo {
         } else {
             self.quiet = 0;
         }
+    }
+
+    /// Everything the line can still play is silent.
+    pub(crate) fn rung_out(&self) -> bool {
+        self.quiet > self.delay.max(self.next)
+    }
+
+    /// Forget everything in it (free, however long the line).
+    pub(crate) fn clear(&mut self) {
+        self.written = 0;
+        self.quiet = 0;
+        self.lp = [0.0; 2];
+        self.lo = [0.0; 2];
+        (self.delay, self.next, self.xf) = (self.target, self.target, 0.0);
+    }
+
+    /// Every value it keeps from one frame to the next, for tests.
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> impl Iterator<Item = &f32> {
+        self.buf.iter().flatten().chain(&self.lp).chain(&self.lo)
+    }
+}
+
+/// Echo: the sound repeats every BEATS, each repeat a little quieter and
+/// duller. Depth sets the echoes' level (the dry sound stays at unity) and
+/// how long they go on: feedback rises from 0.35 to 0.7.
+struct Echo {
+    line: EchoLine,
+    fade: Fade,
+    depth: Smooth,
+    idle: bool,
+}
+
+impl Echo {
+    fn new(sr: f64) -> Self {
+        Self {
+            line: EchoLine::new(sr),
+            fade: Fade::new(sr),
+            depth: Smooth::new(0.5, sr),
+            idle: true,
+        }
+    }
+
+    fn prepare(&mut self, p: &Params) {
+        self.line.set_time(p.beats_s);
+        if p.fed && self.idle {
+            self.idle = false;
+            self.depth.now = p.depth;
+        }
+        self.fade.target = if p.fed { 1.0 } else { 0.0 };
+        self.depth.target = p.depth;
+        if p.prime {
+            self.fade.now = self.fade.target;
+            self.depth.now = p.depth;
+        }
+    }
+
+    #[inline]
+    fn run(&mut self, x: [f32; 2]) -> [f32; 2] {
+        let f = self.fade.next();
+        let depth = self.depth.next();
+        let e = self.line.read();
+        let fb = ECHO_FEEDBACK.0 + (ECHO_FEEDBACK.1 - ECHO_FEEDBACK.0) * depth;
+        self.line.write([x[0] * f, x[1] * f], e, fb);
         let g = ECHO_WET * depth;
         [x[0] + e[0] * g, x[1] + e[1] * g]
     }
@@ -315,13 +378,9 @@ impl Echo {
 
     /// Off, and everything the echo can still play is silent: go idle.
     fn settle(&mut self) {
-        if !self.idle && self.fade.off() && self.quiet > self.delay.max(self.next) {
+        if !self.idle && self.fade.off() && self.line.rung_out() {
             self.idle = true;
-            self.written = 0;
-            self.quiet = 0;
-            self.lp = [0.0; 2];
-            self.lo = [0.0; 2];
-            (self.delay, self.next, self.xf) = (self.target, self.target, 0.0);
+            self.line.clear();
         }
     }
 }
@@ -804,8 +863,7 @@ impl FxChain {
     fn state(&self) -> Vec<f32> {
         let mut v = Vec::new();
         for s in &self.slots {
-            v.extend(s.echo.buf.iter().flatten());
-            v.extend(s.echo.lp.iter().chain(&s.echo.lo));
+            v.extend(s.echo.line.state());
             for c in s.reverb.combs.iter().flatten() {
                 v.extend(&c.buf);
                 v.push(c.store);
@@ -823,7 +881,7 @@ impl FxChain {
 
 /// The deck's BPM at `t` for timing its effects: from its beatgrid and
 /// tempo, or 120 without a grid.
-fn deck_bpm(st: &DeckState, t: i64) -> f64 {
+pub(crate) fn deck_bpm(st: &DeckState, t: i64) -> f64 {
     st.effective_bpm_at(t)
         .filter(|b| b.is_finite() && *b > 1.0)
         .unwrap_or(NO_GRID_BPM)
@@ -1075,7 +1133,7 @@ mod tests {
     #[test]
     fn long_echoes_halve_until_they_fit() {
         let c = FxChain::new(48_000.0);
-        let e = &c.slots[0].echo;
+        let e = &c.slots[0].echo.line;
         assert_eq!(e.frames(1.5), 72_000);
         assert_eq!(e.frames(2.0), 96_000);
         // 32 beats at 120 BPM is 16 s: 2 s.

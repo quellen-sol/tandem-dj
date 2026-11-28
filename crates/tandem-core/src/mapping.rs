@@ -21,8 +21,8 @@
 use crate::config::{step_tempo_range, DEFAULT_TEMPO_RANGE};
 use crate::meter::{to_db, Levels};
 use crate::model::{
-    deck_letter, Action, RoomState, BEAT_LOOPS, DECKS, FX_BEATS, FX_SLOTS, ROLLS, TEMPO_MAX,
-    TEMPO_MIN,
+    deck_letter, Action, RoomState, SweepFx, BEAT_LOOPS, DECKS, FX_BEATS, FX_SLOTS, ROLLS,
+    TEMPO_MAX, TEMPO_MIN,
 };
 use crate::render::LocalParams;
 use crate::wheel::{self, Position};
@@ -229,6 +229,13 @@ pub enum Target {
     Filter {
         deck: u8,
     },
+    /// A Sweep FX button (the Denon SC Live 4's): from now on every
+    /// channel's filter knob works this sweep FX, for the whole mixer.
+    /// Pressing the one already chosen turns sweep FX off, and the knobs
+    /// do nothing. Lit while it's chosen.
+    SweepFx {
+        kind: SweepFx,
+    },
     Pfl {
         deck: u8,
     },
@@ -400,6 +407,9 @@ impl Target {
             }
             Target::Trim { deck: d } => format!("Deck {} · Trim", deck(d)),
             Target::Filter { deck: d } => format!("Deck {} · Filter", deck(d)),
+            Target::SweepFx { kind } => {
+                format!("Sweep FX button: {} (again: off)", kind.label())
+            }
             Target::Pfl { deck: d } => format!("Deck {} · Headphone cue", deck(d)),
             Target::Jog { deck: d } => {
                 format!("Deck {} · Jog wheel, both (touch decides)", deck(d))
@@ -508,7 +518,8 @@ impl Target {
             | Eject { deck }
             | PadMode { deck, .. } => deck,
             // An FX unit works whichever deck it's pointed at.
-            Crossfader
+            Target::SweepFx { .. }
+            | Crossfader
             | CueMix
             | HeadphoneLevel
             | MasterLevel
@@ -642,7 +653,9 @@ impl Target {
                 self::PadMode::Rolls => Part::Rolls,
             },
             Trim { .. } | Eq { .. } | Filter { .. } | Volume { .. } | Pfl { .. } => Part::Channel,
-            Crossfader | CueMix | HeadphoneLevel | MasterLevel => Part::Mixer,
+            Target::SweepFx { .. } | Crossfader | CueMix | HeadphoneLevel | MasterLevel => {
+                Part::Mixer
+            }
             Browse | BrowsePress | BrowseBack => Part::Browse,
             FxOn { .. }
             | FxDepth { .. }
@@ -742,6 +755,9 @@ impl Target {
             v.push(Target::Filter { deck: d });
             v.push(Target::Volume { deck: d });
             v.push(Target::Pfl { deck: d });
+        }
+        for kind in SweepFx::ALL {
+            v.push(Target::SweepFx { kind });
         }
         v.push(Target::Crossfader);
         v.push(Target::CueMix);
@@ -2026,7 +2042,7 @@ pub struct MidiEngine {
 
 /// Where a mapping's FX units start (decks past D work nothing).
 /// The Denon SC Live 4's built-in mapping as it was up to preset 13: decks
-/// A and B only, and no DECK buttons or SHIFT + LOAD.
+/// A and B only, and no DECK buttons, SHIFT + LOAD or Sweep FX buttons.
 #[cfg(test)]
 pub(crate) fn sc_live_4_preset_13() -> Mapping {
     let mut m = sc_live_4_preset_14();
@@ -2039,6 +2055,7 @@ pub(crate) fn sc_live_4_preset_13() -> Mapping {
                 | Target::Eject { .. }
                 | Target::TempoRangeDown { .. }
                 | Target::TempoRangeUp { .. }
+                | Target::SweepFx { .. }
         ) && b.target.deck().is_none_or(|d| d < 2)
             && !b.rel.is_position()
     });
@@ -2049,7 +2066,8 @@ pub(crate) fn sc_live_4_preset_13() -> Mapping {
 }
 
 /// The Denon SC Live 4's built-in mapping as it was at preset 14: no KEY
-/// LOCK / KEY SYNC, and no SHIFT + PITCH BEND for the tempo range.
+/// LOCK / KEY SYNC, no SHIFT + PITCH BEND for the tempo range, and no Sweep
+/// FX buttons.
 #[cfg(test)]
 pub(crate) fn sc_live_4_preset_14() -> Mapping {
     let mut m = builtin_preset("SC LIVE 4").unwrap();
@@ -2061,6 +2079,7 @@ pub(crate) fn sc_live_4_preset_14() -> Mapping {
                 | Target::KeySyncOff { .. }
                 | Target::TempoRangeDown { .. }
                 | Target::TempoRangeUp { .. }
+                | Target::SweepFx { .. }
         )
     });
     m
@@ -3033,6 +3052,10 @@ impl MidiEngine {
                         out.push(MidiOut::Action(a));
                     }
                 }
+                Target::SweepFx { kind } if down => {
+                    let kind = (room.sweep_fx != Some(kind)).then_some(kind);
+                    out.push(MidiOut::Action(Action::SweepFx { kind }));
+                }
                 Target::Pfl { deck } if down => out.push(MidiOut::TogglePfl(deck)),
                 Target::JogTouch { deck } => {
                     let d = deck as usize;
@@ -3944,6 +3967,7 @@ impl MidiEngine {
                 let d = &room.decks[deck as usize];
                 d.key_synced || (d.key_lock && b.light.is_none_or(|(_, dim)| dim == 0))
             }
+            Target::SweepFx { kind } => room.sweep_fx == Some(kind),
             Target::Pfl { deck } => local.pfl[deck as usize],
             // Lit while looping; LOOP IN also while it waits for LOOP OUT.
             Target::LoopIn { deck } => {
@@ -4344,7 +4368,8 @@ const DENON_ROLL_PAD: Option<(u8, u8)> = Some((63, 17));
 /// sends, so the two decks take turns on its controls and Tandem keeps track
 /// of which it's on, which the jog wheel screens show. Mixer channels 1 to 4
 /// are decks A to D, on channels 1 to 4, and LOAD, the browse section,
-/// crossfader, MASTER and the headphone knobs are on channel 16.
+/// crossfader, MASTER, the headphone knobs and the Sweep FX buttons are on
+/// channel 16.
 ///
 /// The pads send notes 0x0F–0x16 in every pad mode, and SHIFT doesn't
 /// change what anything sends, so Tandem keeps track of both: SHIFT (note
@@ -4480,6 +4505,19 @@ fn denon_sc_live_4(device: &str) -> Mapping {
     m.bind(Trigger::cc(15, 0x13), Target::HeadphoneLevel);
     m.bind(Trigger::cc(15, 0x05), Target::Browse).rel = RelMode::TwosComplement;
     m.bind(Trigger::note(15, 0x06), Target::BrowsePress);
+    // The Sweep FX buttons, for the whole mixer: what the SWEEP FX knobs
+    // (CC 0x0B, the channels' filter) work. Pressed 127, let go with a note
+    // on of 0; lit 127 when chosen and 1 (dim) otherwise. From Mixxx's
+    // mapping, written on a unit; not seen here yet. (Since preset 15.)
+    for (note, kind) in [
+        (0x15, SweepFx::Filter),
+        (0x16, SweepFx::Echo),
+        (0x17, SweepFx::Noise),
+        (0x18, SweepFx::WashOut),
+    ] {
+        m.bind(Trigger::note(15, note), Target::SweepFx { kind })
+            .light = DENON_BUTTON;
+    }
     m
 }
 
@@ -6873,6 +6911,170 @@ mod tests {
         assert_eq!(tap(&mut e, 0x94, 0x0A), act(Action::Play { deck: 2 }));
     }
 
+    /// The SC Live 4's Sweep FX buttons choose what every channel's SWEEP FX
+    /// knob works, for the whole mixer: a press chooses one, a press on the
+    /// one chosen turns sweep FX off. The chosen one is lit, the others dim.
+    /// They're the mixer's: DECK doesn't change them.
+    #[test]
+    fn sc_live_4_sweep_fx_buttons_choose_what_the_knobs_do() {
+        let mut e = sc_live_4();
+        let local = LocalParams::default();
+        let mut room = RoomState::default();
+        assert_eq!(room.sweep_fx, Some(SweepFx::Filter), "as Engine OS starts");
+        let mut t = 1_000_000;
+        let mut press = |e: &mut MidiEngine, room: &RoomState, note: u8| {
+            t += 100_000;
+            let mut out = e.handle_at(&[0x9F, note, 0x7F], t, room, &local);
+            // Let go with a note on of velocity 0: nothing more.
+            let up = e.handle_at(&[0x9F, note, 0x00], t + 50_000, room, &local);
+            assert_eq!(up, []);
+            out.extend(up);
+            out
+        };
+        let sweep = |kind: Option<SweepFx>| act(Action::SweepFx { kind });
+        let lights = |e: &MidiEngine, room: &RoomState| -> Vec<Option<u8>> {
+            let all = e.lights(room, &local);
+            (0x15..=0x18)
+                .map(|n| all.iter().find(|l| l.0 == (0x9F, n)).map(|l| l.1))
+                .collect()
+        };
+        assert_eq!(lights(&e, &room), [Some(127), Some(1), Some(1), Some(1)]);
+        for (note, kind) in [
+            (0x16, SweepFx::Echo),
+            (0x17, SweepFx::Noise),
+            (0x18, SweepFx::WashOut),
+            (0x15, SweepFx::Filter),
+        ] {
+            assert_eq!(press(&mut e, &room, note), sweep(Some(kind)), "{kind:?}");
+            room.sweep_fx = Some(kind);
+            let lit: Vec<Option<u8>> = (0x15..=0x18)
+                .map(|n| Some(if n == note { 127 } else { 1 }))
+                .collect();
+            assert_eq!(lights(&e, &room), lit, "{kind:?}");
+        }
+        // The one chosen again: off, every light dim.
+        assert_eq!(press(&mut e, &room, 0x15), sweep(None));
+        room.sweep_fx = None;
+        assert_eq!(lights(&e, &room), [Some(1); 4]);
+        assert_eq!(press(&mut e, &room, 0x16), sweep(Some(SweepFx::Echo)));
+        room.sweep_fx = Some(SweepFx::Echo);
+        // Either side on deck C or D, or SHIFT held: the same buttons.
+        for side in [0x94, 0x95] {
+            let deck_button = e.handle_at(&[side, 0x1F, 0x7F], 9_000_000, &room, &local);
+            assert_eq!(deck_button, []);
+            e.handle_at(&[side, 0x1F, 0x00], 9_000_000, &room, &local);
+        }
+        assert_eq!(e.side_decks(), [2, 3]);
+        assert_eq!(press(&mut e, &room, 0x18), sweep(Some(SweepFx::WashOut)));
+        e.handle_at(&[0x94, 0x1C, 0x7F], 9_000_000, &room, &local);
+        assert_eq!(press(&mut e, &room, 0x16), sweep(None));
+        e.handle_at(&[0x94, 0x1C, 0x00], 9_000_000, &room, &local);
+        // The knobs are the channels' filter knobs, as they were: CC 0x0B on
+        // mixer channels 1 to 4.
+        for mx in 0..4u8 {
+            assert_eq!(
+                e.handle_at(&[0xB0 | mx, 0x0B, 0x00], 9_000_000, &room, &local),
+                act(Action::Filter { deck: mx, v: 0.0 })
+            );
+        }
+    }
+
+    #[test]
+    fn sweep_fx_buttons_can_be_learned() {
+        let all = Target::all();
+        for kind in SweepFx::ALL {
+            let t = Target::SweepFx { kind };
+            assert_eq!(all.iter().filter(|&&x| x == t).count(), 1, "{t:?}");
+            assert_eq!(
+                (t.kind(), t.deck(), t.unit()),
+                (TargetKind::Button, None, None)
+            );
+            assert_eq!(t.group(), (Part::Mixer, None));
+            assert!(t.label().contains(kind.label()), "{}", t.label());
+        }
+        // In the mixer's group, before the crossfader.
+        let first = all
+            .iter()
+            .position(|&t| {
+                t == Target::SweepFx {
+                    kind: SweepFx::Filter,
+                }
+            })
+            .unwrap();
+        assert_eq!(all[first + 4], Target::Crossfader);
+        let mut e = engine();
+        let (room, local) = (RoomState::default(), LocalParams::default());
+        e.learn = Some(Target::SweepFx {
+            kind: SweepFx::Noise,
+        });
+        let out = e.handle(&[0x90, 0x30, 0x7F], &room, &local);
+        assert!(
+            matches!(&out[..], [MidiOut::Learned(b)] if b.trigger == Trigger::note(0, 0x30)),
+            "{out:?}"
+        );
+        e.handle(&[0x80, 0x30, 0x00], &room, &local);
+        assert_eq!(
+            e.handle(&[0x90, 0x30, 0x7F], &room, &local),
+            act(Action::SweepFx {
+                kind: Some(SweepFx::Noise)
+            })
+        );
+        // Learned lights are plain: lit while chosen.
+        let mut noisy = room;
+        noisy.sweep_fx = Some(SweepFx::Noise);
+        assert_eq!(e.lights(&noisy, &local), [((0x90, 0x30), 0x7F)]);
+        assert_eq!(e.lights(&room, &local), [((0x90, 0x30), 0)]);
+    }
+
+    /// A DJ's saved SC Live 4 mapping (preset 14) picks up the Sweep FX
+    /// buttons by itself, and keeps what the DJ has on any of them.
+    #[test]
+    fn saved_sc_live_4_mappings_gain_the_sweep_fx_buttons() {
+        let preset = builtin_preset("SC LIVE 4").unwrap();
+        assert_eq!(preset.preset_version, 15);
+        let mut plain = sc_live_4_preset_14();
+        // The 4 buttons; preset 15 also brought 8 for KEY LOCK (and SHIFT +
+        // it) and 8 for SHIFT + PITCH BEND (the tempo range).
+        assert_eq!(plain.upgrade_from(&preset), 4 + 16);
+        assert_eq!(lacks(&preset, &plain), [] as [String; 0]);
+        assert_eq!(lacks(&plain, &preset), [] as [String; 0]);
+        assert_eq!(plain.preset_version, PRESET_VERSION);
+        assert_eq!(plain.upgrade_from(&preset), 0, "only once");
+        // A DJ who put BACK on ECHO's button, added a control of their
+        // own, and calibrated the jog wheels.
+        let mut saved = sc_live_4_preset_14();
+        saved.bind(Trigger::note(15, 0x16), Target::BrowseBack);
+        saved.bind(Trigger::note(4, 0x40), Target::LoopHalve { deck: 0 });
+        saved.jog_ticks_per_rev = Some(1012.0);
+        let mine = saved.clone();
+        assert_eq!(saved.upgrade_from(&preset), 3 + 16);
+        assert_eq!(saved.jog_ticks_per_rev, Some(1012.0));
+        assert_eq!(
+            lacks(&mine, &saved),
+            [] as [String; 0],
+            "nothing taken away"
+        );
+        let mut e = MidiEngine::new(saved, 0.08);
+        assert_eq!(tap(&mut e, 0x9F, 0x16), [MidiOut::BrowseBack]);
+        assert_eq!(tap(&mut e, 0x94, 0x40), act(Action::LoopHalve { deck: 0 }));
+        for (note, kind) in [
+            (0x15, None),
+            (0x17, Some(SweepFx::Noise)),
+            (0x18, Some(SweepFx::WashOut)),
+        ] {
+            assert_eq!(tap(&mut e, 0x9F, note), act(Action::SweepFx { kind }));
+        }
+        // The other presets have nothing new at 15: an upgrade gives back
+        // only what the DJ took away (as every bump does).
+        for port in ["DDJ-FLX6", "DDJ-FLX4", "DJControl Inpulse 200 Mk2"] {
+            let preset = builtin_preset(port).unwrap();
+            let mut saved = preset.clone();
+            saved.preset_version = 14;
+            assert_eq!(saved.upgrade_from(&preset), 0, "{port}");
+            assert_eq!(saved, preset);
+        }
+    }
+
     #[test]
     fn sc_live_4_upgrades_keep_what_the_dj_changed() {
         let preset = builtin_preset("SC LIVE 4").unwrap();
@@ -7178,9 +7380,9 @@ mod tests {
         let preset = builtin_preset("SC LIVE 4").unwrap();
         let mut plain = sc_live_4_preset_14();
         plain.jog_ticks_per_rev = Some(1012.0);
-        // 8 for KEY LOCK, and 8 for SHIFT + PITCH BEND (the tempo range),
-        // which came with preset 15 too.
-        assert_eq!(plain.upgrade_from(&preset), 8 + 8);
+        // 8 for KEY LOCK; preset 15 also brought 8 for SHIFT + PITCH BEND
+        // (the tempo range) and the 4 Sweep FX buttons.
+        assert_eq!(plain.upgrade_from(&preset), 8 + 8 + 4);
         assert_eq!(lacks(&preset, &plain), [] as [String; 0]);
         assert_eq!(lacks(&plain, &preset), [] as [String; 0]);
         assert_eq!(plain.preset_version, PRESET_VERSION);
@@ -7208,8 +7410,9 @@ mod tests {
                 .bind(Trigger::note(4, 0x22), Target::Reloop { deck })
                 .layered = true;
         }
-        // The right side's, and the 8 tempo range bindings of preset 15.
-        assert_eq!(custom.upgrade_from(&preset), 4 + 8, "the right side's");
+        // The right side's, and preset 15's 8 tempo range bindings and 4
+        // Sweep FX buttons.
+        assert_eq!(custom.upgrade_from(&preset), 4 + 8 + 4, "the right side's");
         let mut e = MidiEngine::new(custom, 0.08);
         for deck in [0, 2] {
             assert_eq!(tap(&mut e, 0x94, 0x22), act(Action::Reloop { deck }));
@@ -7755,9 +7958,9 @@ mod tests {
         // Untouched: the preset as it is now, once.
         let mut plain = sc_live_4_preset_14();
         assert!(plain_ranges(&plain).is_empty());
-        // 8 for the tempo ranges, and 8 for KEY LOCK (and SHIFT + it), which
-        // came with preset 15 too.
-        assert_eq!(plain.upgrade_from(&preset), 8 + 8);
+        // 8 for the tempo ranges; preset 15 also brought 8 for KEY LOCK (and
+        // SHIFT + it) and the 4 Sweep FX buttons.
+        assert_eq!(plain.upgrade_from(&preset), 8 + 8 + 4);
         assert_eq!(lacks(&preset, &plain), [] as [String; 0]);
         assert_eq!(lacks(&plain, &preset), [] as [String; 0]);
         assert_eq!(plain.preset_version, PRESET_VERSION);
@@ -8517,7 +8720,9 @@ mod tests {
         let preset = builtin_preset("SC LIVE 4").unwrap();
         let rolls = |b: &Binding| b.mode == Some(PadMode::Rolls);
         let mut saved = preset.clone();
-        saved.preset_version = 13;
+        // From before the decks took turns, so the DJ's own pads are copied
+        // to the side's other deck too.
+        saved.preset_version = FIRST_LAYERED_PRESET - 1;
         saved.bindings.retain(|b| !rolls(b));
         // ...but not on a pad the DJ learned a control onto (it works in
         // every mode), or one they learned a roll onto themselves.
