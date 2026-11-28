@@ -240,7 +240,7 @@ What every channel's filter knob works, one choice for the whole mixer, like the
 
 **Silent or audible.** The load and eject rule (`render::master_gain`, see [Loading onto a deck](#loading-onto-a-deck)) counts the knob only while it's the filter: an echo, noise or a wash out leaves a deck heard, even at Wash Out's ends, where the track is gone but its echo isn't.
 
-**Cost** (`examples/fx_bench.rs`, on Linux): with sweep FX chosen and the knobs in the middle a lane costs about 0.1% of a core *less* than with the filter, which then doesn't run; one echo, noise or wash out running costs about what the filter did; four echoes about 0.2% more. Each lane allocates two 2-second echo lines per channel, about 1.5 MB per channel at 48 kHz.
+**Cost** (`examples/fx_bench.rs`, on Linux and natively on Windows): with sweep FX chosen and the knobs in the middle a lane costs about 0.1% of a core *less* than with the filter, which then doesn't run; one echo, noise or wash out running costs about what the filter did; four echoes about 0.2% more. Each lane allocates two 2-second echo lines per channel, about 1.5 MB per channel at 48 kHz.
 
 **Controller.** `Target::SweepFx { kind }`: a press chooses that sweep FX, a press on the one chosen turns them off. Lit while chosen. Learnable in Settings → Controller (Mixer group); the step-by-step setup doesn't ask for them. The Denon SC Live 4's four buttons are notes 0x15–0x18 on MIDI channel 16, lit 127 when chosen and 1 (dim) otherwise, from Mixxx's mapping (`docs/controllers/denon-sc-live-4.md`). Preset 15 gives them to saved mappings. Its SWEEP FX knobs were already the filter knobs (CC 0x0B on channels 1–4). Mixxx flashes the chosen light while a knob is off the middle; Tandem doesn't.
 
