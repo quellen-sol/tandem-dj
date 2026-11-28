@@ -733,6 +733,8 @@ On the SC Live 4:
 8. Channel fader down while echoing: does the echo go with it? Headphone cue: is the sweep FX heard there too?
 9. Decks C and D (mixer channels 3 and 4): the same?
 10. Load onto a playing deck whose fader is up and whose knob is at WASH OUT's end: is the load refused (its echo is still heard)?
+11. Press DECK on either side, and hold SHIFT: do the four buttons still do the same?
+12. With a mapping saved by an older version: do the four buttons work, with your own controls and jog calibration kept?
 
 In a room: does a sweep FX chosen in one booth light the same button and sound the same in the other, and in the broadcast?
 
