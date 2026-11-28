@@ -1,9 +1,9 @@
 //! Settings and file locations.
 
-use crate::model::XfCurve;
+use crate::model::{XfCurve, DECKS};
 use crate::protocol::DEFAULT_PORT;
 use crate::render::LocalParams;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,8 +122,10 @@ pub struct Settings {
     /// "Broadcaster only" was ticked the last time this booth joined.
     pub join_as_broadcaster: bool,
     pub max_upload_mb_s: f32,
-    /// Tempo fader range, e.g. 0.08 = ±8%.
-    pub tempo_range: f64,
+    /// Each deck's tempo fader range, A to D: 0.08 = ±8%. Up to v0.16 one
+    /// range served every deck, saved as `tempo_range`: it goes to all four.
+    #[serde(alias = "tempo_range", deserialize_with = "tempo_ranges_any")]
+    pub tempo_ranges: [f64; DECKS],
     pub local: LocalParams,
     /// None: each list in its own order (folder, crate or share order).
     pub library_sort: Option<LibrarySort>,
@@ -153,7 +155,7 @@ impl Default for Settings {
             last_join: String::new(),
             join_as_broadcaster: false,
             max_upload_mb_s: 2.0,
-            tempo_range: 0.08,
+            tempo_ranges: [DEFAULT_TEMPO_RANGE; DECKS],
             local: LocalParams::default(),
             library_sort: None,
             frame_rate: FrameRate::default(),
@@ -163,6 +165,64 @@ impl Default for Settings {
             quantize_loops: true,
         }
     }
+}
+
+/// The tempo fader ranges a deck can have, as on the Denon SC Live 4 (but
+/// for its ±4% and ±20%): ±6% to ±100%. At ±100% the bottom of the fader
+/// stops the track and the top plays it at double speed.
+pub const TEMPO_RANGES: [f64; 7] = [0.06, 0.08, 0.10, 0.16, 0.25, 0.50, 1.00];
+
+/// A deck's tempo range until the DJ picks another.
+pub const DEFAULT_TEMPO_RANGE: f64 = 0.08;
+
+/// The next tempo range down or up [`TEMPO_RANGES`] from `range`, stopping
+/// at the ends. A range that isn't in the list goes to the nearest one that
+/// way.
+pub fn step_tempo_range(range: f64, up: bool) -> f64 {
+    let next = if up {
+        TEMPO_RANGES.iter().find(|&&r| r > range + 1e-9)
+    } else {
+        TEMPO_RANGES.iter().rev().find(|&&r| r < range - 1e-9)
+    };
+    match next {
+        Some(&r) => r,
+        // At an end, or past it: as far as the list goes.
+        None if up => range.max(TEMPO_RANGES[TEMPO_RANGES.len() - 1]),
+        None => range.min(TEMPO_RANGES[0]),
+    }
+}
+
+/// "±8%".
+pub fn tempo_range_label(range: f64) -> String {
+    format!("±{:.0}%", range * 100.0)
+}
+
+/// Each deck's tempo range, from a settings file of any age: one range for
+/// every deck (`tempo_range`, up to v0.16), or one each, any number of them.
+/// Anything else, and a range that can't be one, is ±8%: a strict field
+/// would fail to load, and with it every other setting.
+fn tempo_ranges_any<'de, D: Deserializer<'de>>(d: D) -> Result<[f64; DECKS], D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        One(f64),
+        Each(Vec<f64>),
+        Other(serde::de::IgnoredAny),
+    }
+    let range = |r: f64| {
+        if r.is_finite() && r >= 0.01 {
+            r.min(1.0)
+        } else {
+            DEFAULT_TEMPO_RANGE
+        }
+    };
+    Ok(match Saved::deserialize(d)? {
+        Saved::One(r) => [range(r); DECKS],
+        Saved::Each(v) => {
+            std::array::from_fn(|i| v.get(i).copied().map_or(DEFAULT_TEMPO_RANGE, range))
+        }
+        Saved::Other(_) => [DEFAULT_TEMPO_RANGE; DECKS],
+    })
 }
 
 impl Settings {
@@ -358,6 +418,75 @@ mod tests {
         assert!(old.quantize_loops);
         let off: Settings = serde_json::from_str(r#"{"quantize_loops":false}"#).unwrap();
         assert!(!off.quantize_loops);
+    }
+
+    #[test]
+    fn each_deck_has_its_own_tempo_range() {
+        // Up to v0.16: one range for every deck.
+        let old: Settings = serde_json::from_str(r#"{"name":"Alice","tempo_range":0.16}"#).unwrap();
+        assert_eq!(old.tempo_ranges, [0.16; DECKS]);
+        assert_eq!(old.name, "Alice");
+        // Older still: none saved.
+        let none: Settings = serde_json::from_str(r#"{"name":"Alice"}"#).unwrap();
+        assert_eq!(none.tempo_ranges, [0.08; DECKS]);
+        // Now: one each, and back the same.
+        let s = Settings {
+            tempo_ranges: [0.08, 1.0, 0.5, 0.06],
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(
+            json.contains(r#""tempo_ranges":[0.08,1.0,0.5,0.06]"#),
+            "{json}"
+        );
+        assert!(!json.contains(r#""tempo_range":"#), "{json}");
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.tempo_ranges, s.tempo_ranges);
+        // Whatever is there, the rest of the settings still load.
+        for (saved, ranges) in [
+            (r#"[0.25, 0.5]"#, [0.25, 0.5, 0.08, 0.08]),
+            (r#"[0.1, 0.1, 0.1, 0.1, 0.1]"#, [0.1; DECKS]),
+            (r#""wide""#, [0.08; DECKS]),
+            (r#"0"#, [0.08; DECKS]),
+            (r#"-0.5"#, [0.08; DECKS]),
+            (r#"3"#, [1.0; DECKS]),
+            (r#"null"#, [0.08; DECKS]),
+        ] {
+            let s: Settings =
+                serde_json::from_str(&format!(r#"{{"name":"Alice","tempo_ranges":{saved}}}"#))
+                    .unwrap();
+            assert_eq!(
+                (s.name.as_str(), s.tempo_ranges),
+                ("Alice", ranges),
+                "{saved}"
+            );
+        }
+    }
+
+    #[test]
+    fn tempo_ranges_step_and_stop_at_the_ends() {
+        let mut r = 0.08;
+        let mut up = vec![];
+        for _ in 0..7 {
+            r = step_tempo_range(r, true);
+            up.push(r);
+        }
+        assert_eq!(up, [0.10, 0.16, 0.25, 0.50, 1.00, 1.00, 1.00]);
+        let mut down = vec![];
+        for _ in 0..8 {
+            r = step_tempo_range(r, false);
+            down.push(r);
+        }
+        assert_eq!(down, [0.50, 0.25, 0.16, 0.10, 0.08, 0.06, 0.06, 0.06]);
+        // A range from elsewhere goes to the nearest one that way.
+        assert_eq!(step_tempo_range(0.12, true), 0.16);
+        assert_eq!(step_tempo_range(0.12, false), 0.10);
+        assert_eq!(step_tempo_range(0.04, false), 0.04);
+        assert_eq!(step_tempo_range(0.04, true), 0.06);
+        assert_eq!(
+            TEMPO_RANGES.map(tempo_range_label),
+            ["±6%", "±8%", "±10%", "±16%", "±25%", "±50%", "±100%"]
+        );
     }
 
     #[test]

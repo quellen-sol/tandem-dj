@@ -1049,7 +1049,7 @@ impl TandemApp {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 self.sync_buttons(ui, d, view, vec2(52.0, 20.0));
-                self.tempo_controls(ui, d, &st, false);
+                self.tempo_controls(ui, d, &st, &view.room, false);
             });
         });
     }
@@ -1156,7 +1156,7 @@ impl TandemApp {
                 }
                 self.key_controls(ui, d, view, true);
                 ui.add_space(4.0);
-                self.tempo_controls(ui, d, &st, true);
+                self.tempo_controls(ui, d, &st, &view.room, true);
             });
         });
     }
@@ -1403,18 +1403,28 @@ impl TandemApp {
         }
     }
 
-    /// The tempo slider (filling the row), reset, and pitch bend. Compact:
-    /// without the "tempo" label.
-    fn tempo_controls(&mut self, ui: &mut egui::Ui, d: usize, st: &DeckState, compact: bool) {
+    /// The tempo slider (filling the row), the deck's tempo range, reset,
+    /// and pitch bend. Compact: without the "tempo" label.
+    fn tempo_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        d: usize,
+        st: &DeckState,
+        room: &tandem_core::model::RoomState,
+        compact: bool,
+    ) {
+        use tandem_core::config::{tempo_range_label, TEMPO_RANGES};
         let deck = d as u8;
-        let range = (self.settings.tempo_range * 100.0) as f32;
+        let now = self.settings.tempo_ranges[d];
+        let range = (now * 100.0) as f32;
         let mut pct = ((st.tempo - 1.0) * 100.0) as f32;
-        // Room for the value, the label, reset and the two bend buttons.
-        let gaps = 5.0 * ui.spacing().item_spacing.x;
+        // Room for the value, the label, the range, reset and the two bend
+        // buttons.
+        let gaps = 6.0 * ui.spacing().item_spacing.x;
         let (rest, least) = if compact {
-            (128.0 + gaps, 30.0)
+            (168.0 + gaps, 30.0)
         } else {
-            (150.0 + gaps, 60.0)
+            (190.0 + gaps, 60.0)
         };
         ui.spacing_mut().slider_width = (ui.available_width() - rest).max(least);
         let slider = egui::Slider::new(&mut pct, -range..=range)
@@ -1433,6 +1443,24 @@ impl TandemApp {
                 deck,
                 tempo: 1.0 + pct as f64 / 100.0,
             });
+        }
+        // How far this deck's tempo fader reaches (the slider's too).
+        let mut pick = None;
+        ui.menu_button(RichText::new(tempo_range_label(now)).small(), |ui| {
+            for r in TEMPO_RANGES {
+                if ui
+                    .selectable_label(r == now, tempo_range_label(r))
+                    .clicked()
+                {
+                    pick = Some(r);
+                    ui.close_menu();
+                }
+            }
+        })
+        .response
+        .on_hover_text("Tempo range: how far the tempo fader reaches. Changing it leaves the tempo where it is. (SHIFT + PITCH BEND −/+ on the SC Live 4.)");
+        if let Some(r) = pick {
+            self.set_tempo_range(d, r, room);
         }
         if ui.small_button("0").on_hover_text("Reset tempo").clicked() {
             self.pending.push(Action::Tempo { deck, tempo: 1.0 });

@@ -5,7 +5,7 @@ use crate::app::{CrateMode, SettingsTab, TandemApp};
 use crate::output;
 use eframe::egui::{self, Color32, RichText};
 use std::net::IpAddr;
-use tandem_core::config::{FrameRate, Route};
+use tandem_core::config::{tempo_range_label, FrameRate, Route, TEMPO_RANGES};
 use tandem_core::mapping::{builtin_preset, Binding, Mapping, MidiEngine, RelMode, Target};
 use tandem_core::session::{SessionView, ShareState};
 use tandem_core::terms::{
@@ -669,21 +669,47 @@ impl TandemApp {
             );
         });
         ui.horizontal(|ui| {
-            ui.label("Tempo fader range");
-            let mut range = self.settings.tempo_range;
+            ui.label("Tempo fader range, all decks");
+            // Each deck has its own (SHIFT + PITCH BEND, or beside its tempo
+            // slider): this sets all four.
+            let ranges = self.settings.tempo_ranges;
+            let same = ranges.iter().all(|&r| r == ranges[0]);
+            let mut pick = None;
             egui::ComboBox::from_id_salt("tempo-range")
-                .selected_text(format!("±{:.0}%", range * 100.0))
+                .selected_text(if same {
+                    tempo_range_label(ranges[0])
+                } else {
+                    "mixed".into()
+                })
                 .show_ui(ui, |ui| {
-                    for r in [0.06, 0.08, 0.10, 0.16, 0.25, 0.50] {
-                        ui.selectable_value(&mut range, r, format!("±{:.0}%", r * 100.0));
+                    for r in TEMPO_RANGES {
+                        if ui
+                            .selectable_label(same && ranges[0] == r, tempo_range_label(r))
+                            .clicked()
+                        {
+                            pick = Some(r);
+                        }
                     }
                 });
-            if range != self.settings.tempo_range {
-                self.settings.tempo_range = range;
-                engine.tempo_range = range;
+            if !same {
+                let each: Vec<String> = ranges.iter().map(|&r| tempo_range_label(r)).collect();
+                ui.label(
+                    RichText::new(format!("A to D: {}", each.join(", ")))
+                        .small()
+                        .weak(),
+                );
+            }
+            if let Some(r) = pick {
+                // The decks keep their tempos.
+                for deck in 0..ranges.len() {
+                    engine.set_tempo_range(deck as u8, r, &room);
+                }
+                self.settings.tempo_ranges = [r; tandem_core::model::DECKS];
                 self.mark_dirty();
             }
-        });
+        })
+        .response
+        .on_hover_text("SHIFT + PITCH BEND −/+ on the Denon SC Live 4 changes one deck's, as does the range beside each tempo slider. The tempo never moves for it.");
         ui.horizontal(|ui| {
             changed |= ui
                 .checkbox(&mut engine.mapping.vinyl, "Vinyl mode")

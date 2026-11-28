@@ -18,8 +18,12 @@
 //! without moving the tempo), so when the two disagree the fader works
 //! *relatively* (see [`MidiEngine::tempo_fader`]).
 
+use crate::config::{step_tempo_range, DEFAULT_TEMPO_RANGE};
 use crate::meter::{to_db, Levels};
-use crate::model::{deck_letter, Action, RoomState, BEAT_LOOPS, DECKS, FX_BEATS, FX_SLOTS, ROLLS};
+use crate::model::{
+    deck_letter, Action, RoomState, BEAT_LOOPS, DECKS, FX_BEATS, FX_SLOTS, ROLLS, TEMPO_MAX,
+    TEMPO_MIN,
+};
 use crate::render::LocalParams;
 use crate::wheel::{self, Position};
 use crate::wizard::Wizard;
@@ -188,6 +192,17 @@ pub enum Target {
     /// doesn't (for controllers that send another message with SHIFT, or
     /// as a SHIFT + binding with [`Target::Shift`]).
     TempoShift {
+        deck: u8,
+    },
+    /// The deck's tempo fader reaches less far: one step down
+    /// [`TEMPO_RANGES`](crate::config::TEMPO_RANGES), stopping at ±6% (the
+    /// Denon SC Live 4's SHIFT + PITCH BEND −). The tempo stays where it is
+    /// (see [`MidiEngine::set_tempo_range`]).
+    TempoRangeDown {
+        deck: u8,
+    },
+    /// The tempo fader reaches further, up to ±100% (SHIFT + PITCH BEND +).
+    TempoRangeUp {
         deck: u8,
     },
     /// A four-deck controller's DECK button gave its side to this deck (the
@@ -366,6 +381,12 @@ impl Target {
             Target::TempoShift { deck: d } => {
                 format!("Deck {} · SHIFT + tempo fader (tempo stays)", deck(d))
             }
+            Target::TempoRangeDown { deck: d } => {
+                format!("Deck {} · Tempo fader range − (tempo stays)", deck(d))
+            }
+            Target::TempoRangeUp { deck: d } => {
+                format!("Deck {} · Tempo fader range + (tempo stays)", deck(d))
+            }
             Target::DeckSelect { deck: d } => {
                 format!("Deck {} · DECK button (this side switches to it)", deck(d))
             }
@@ -469,6 +490,8 @@ impl Target {
             | Roll { deck, .. }
             | Tempo { deck }
             | TempoShift { deck }
+            | TempoRangeDown { deck }
+            | TempoRangeUp { deck }
             | DeckSelect { deck }
             | Volume { deck }
             | Eq { deck, .. }
@@ -599,7 +622,12 @@ impl Target {
             | Load { .. }
             | Eject { .. }
             | DeckSelect { .. } => Part::Transport,
-            Tempo { .. } | TempoShift { .. } | BendDown { .. } | BendUp { .. } => Part::Tempo,
+            Tempo { .. }
+            | TempoShift { .. }
+            | TempoRangeDown { .. }
+            | TempoRangeUp { .. }
+            | BendDown { .. }
+            | BendUp { .. } => Part::Tempo,
             LoopIn { .. }
             | LoopOut { .. }
             | Reloop { .. }
@@ -677,6 +705,8 @@ impl Target {
             v.push(Target::TempoShift { deck: d });
             v.push(Target::BendDown { deck: d });
             v.push(Target::BendUp { deck: d });
+            v.push(Target::TempoRangeDown { deck: d });
+            v.push(Target::TempoRangeUp { deck: d });
             v.push(Target::LoopIn { deck: d });
             v.push(Target::LoopOut { deck: d });
             v.push(Target::Reloop { deck: d });
@@ -918,6 +948,15 @@ impl Binding {
     /// Tandem keeps track of.
     fn is_shift_key_release(&self) -> bool {
         self.shift && matches!(self.target, Target::KeySyncOff { .. })
+    }
+
+    /// SHIFT + PITCH BEND, the same.
+    fn is_shift_range(&self) -> bool {
+        self.shift
+            && matches!(
+                self.target,
+                Target::TempoRangeDown { .. } | Target::TempoRangeUp { .. }
+            )
     }
 
     /// The control, and what else it needs: "SHIFT + Note 0x0f · ch 5 (pad
@@ -1272,8 +1311,12 @@ impl Mapping {
         // DECK button the preset binds to two decks gets both.
         let own = self.bindings.clone();
         // SHIFT + LOAD goes where the DJ has LOAD (`shift_load_ejects`), and
-        // SHIFT + KEY LOCK where they have KEY LOCK (`shift_key_releases`).
-        let shift_twin = |b: &&Binding| b.is_shift_load() || b.is_shift_key_release();
+        // SHIFT + KEY LOCK where they have KEY LOCK (`shift_key_releases`),
+        // and SHIFT + PITCH BEND where they have PITCH BEND
+        // (`shift_bend_ranges`).
+        let shift_twin = |b: &&Binding| {
+            b.is_shift_load() || b.is_shift_key_release() || b.is_shift_range()
+        };
         for b in preset.bindings.iter().filter(|b| !shift_twin(b)) {
             let trigger_used = own.iter().any(|x| x.overlaps(b));
             if !trigger_used {
@@ -1286,6 +1329,9 @@ impl Mapping {
         }
         if preset.bindings.iter().any(Binding::is_shift_key_release) {
             added += self.shift_key_releases();
+        }
+        if preset.bindings.iter().any(Binding::is_shift_range) {
+            added += self.shift_bend_ranges();
         }
         for m in &preset.meters {
             if !self
@@ -1632,6 +1678,40 @@ impl Mapping {
         self.bindings.len() - before
     }
 
+    /// The preset steps the tempo range with SHIFT + PITCH BEND, and Tandem
+    /// keeps track of SHIFT: SHIFT + each pitch bend button of this mapping,
+    /// wherever the DJ put it, makes its deck's tempo fader reach less far
+    /// (−) or further (+), unless the DJ has something on that already.
+    /// Returns how many were added.
+    pub(crate) fn shift_bend_ranges(&mut self) -> usize {
+        let ranges: Vec<Binding> = self
+            .bindings
+            .iter()
+            .filter(|b| !b.shift)
+            .filter_map(|b| {
+                let target = match b.target {
+                    Target::BendDown { deck } => Target::TempoRangeDown { deck },
+                    Target::BendUp { deck } => Target::TempoRangeUp { deck },
+                    _ => return None,
+                };
+                Some(Binding {
+                    target,
+                    shift: true,
+                    light: None,
+                    ..b.clone()
+                })
+            })
+            .collect();
+        let own = self.bindings.clone();
+        let before = own.len();
+        self.bindings.extend(
+            ranges
+                .into_iter()
+                .filter(|r| !own.iter().any(|b| b.overlaps(r))),
+        );
+        self.bindings.len() - before
+    }
+
     pub(crate) fn bind(&mut self, trigger: Trigger, target: Target) -> &mut Binding {
         self.bindings.push(Binding {
             trigger,
@@ -1705,6 +1785,12 @@ pub enum MidiOut {
     BrowsePress,
     BrowseBack,
     LoadSelected(u8),
+    /// A deck's tempo fader range is `range` now (SHIFT + PITCH BEND), for
+    /// the app to save and show. Sent at the ends too, where it stays.
+    TempoRange {
+        deck: u8,
+        range: f64,
+    },
     Learned(Binding),
     /// A control was to be added to a target ([`MidiEngine::learn_adds`])
     /// that it does already.
@@ -1815,6 +1901,9 @@ struct Takeover {
     /// Tempo fader only: how far (in tempo) it has moved past the room's
     /// limit, up to one coarse step (see [`MidiEngine::tempo_fader`]).
     past_limit: f64,
+    /// Tempo fader only: where it was, and the deck's tempo, when the range
+    /// changed under a deck that was on it (see [`fader_at`]).
+    curve: Option<(f32, f64)>,
     /// Readings still to come that only say where the control is: the
     /// tempo fader's after a DECK button gave it this deck back, an effect
     /// knob's after FX SELECT moved onto its slot.
@@ -1835,6 +1924,7 @@ impl Takeover {
             last_sent: None,
             last_hw: None,
             past_limit: 0.0,
+            curve: None,
             relearn: 0,
             relearn_fine: false,
         }
@@ -1868,7 +1958,8 @@ pub struct MidiEngine {
     /// The step-by-step setup, while it's open: it takes every message, and
     /// nothing reaches the room.
     pub wizard: Option<Wizard>,
-    pub tempo_range: f64,
+    /// Each deck's tempo fader range (this DJ's setting): 0.08 is ±8%.
+    tempo_ranges: [f64; DECKS],
     /// LOOP IN and OUT snap to the beatgrid (this DJ's setting).
     pub quantize_loops: bool,
     pub last_message: Option<String>,
@@ -1942,8 +2033,13 @@ pub(crate) fn sc_live_4_preset_13() -> Mapping {
     m.preset_version = 13;
     m.deck_displays.clear();
     m.bindings.retain(|b| {
-        !matches!(b.target, Target::DeckSelect { .. } | Target::Eject { .. })
-            && b.target.deck().is_none_or(|d| d < 2)
+        !matches!(
+            b.target,
+            Target::DeckSelect { .. }
+                | Target::Eject { .. }
+                | Target::TempoRangeDown { .. }
+                | Target::TempoRangeUp { .. }
+        ) && b.target.deck().is_none_or(|d| d < 2)
             && !b.rel.is_position()
     });
     for b in &mut m.bindings {
@@ -1953,7 +2049,7 @@ pub(crate) fn sc_live_4_preset_13() -> Mapping {
 }
 
 /// The Denon SC Live 4's built-in mapping as it was at preset 14: no KEY
-/// LOCK / KEY SYNC.
+/// LOCK / KEY SYNC, and no SHIFT + PITCH BEND for the tempo range.
 #[cfg(test)]
 pub(crate) fn sc_live_4_preset_14() -> Mapping {
     let mut m = builtin_preset("SC LIVE 4").unwrap();
@@ -1961,7 +2057,10 @@ pub(crate) fn sc_live_4_preset_14() -> Mapping {
     m.bindings.retain(|b| {
         !matches!(
             b.target,
-            Target::KeyLockOrSync { .. } | Target::KeySyncOff { .. }
+            Target::KeyLockOrSync { .. }
+                | Target::KeySyncOff { .. }
+                | Target::TempoRangeDown { .. }
+                | Target::TempoRangeUp { .. }
         )
     });
     m
@@ -2004,6 +2103,72 @@ fn jog_part(bindings: &[Binding], b: &Binding) -> Option<Target> {
     })
 }
 
+/// Tempo fader ranges for [`MidiEngine::new`]: one for every deck, or one
+/// each.
+pub trait TempoRanges {
+    fn per_deck(self) -> [f64; DECKS];
+}
+
+impl TempoRanges for f64 {
+    fn per_deck(self) -> [f64; DECKS] {
+        [self; DECKS]
+    }
+}
+
+impl TempoRanges for [f64; DECKS] {
+    fn per_deck(self) -> [f64; DECKS] {
+        self
+    }
+}
+
+/// Closer than this (0.05%), a tempo fader is on its deck's tempo.
+const ON_FADER: f64 = 0.0005;
+
+/// The tempo a tempo fader at `v` (0..1) gives on range `range`: 0% in the
+/// middle. `curve`: where the fader was when its range last changed under a
+/// deck that was on it, and the deck's tempo then (see
+/// [`MidiEngine::set_tempo_range`]). The range changed, the tempo didn't, so
+/// from there to the middle the fader still takes the tempo to 0% as it did,
+/// and beyond it the new range carries on from that tempo. On the other
+/// side of the middle it's the new range alone.
+fn fader_at(range: f64, curve: Option<(f32, f64)>, v: f32) -> f64 {
+    let v = v as f64;
+    let plain = 1.0 + (v - 0.5) * 2.0 * range;
+    let Some((p, tempo)) = curve else {
+        return plain;
+    };
+    let p = p as f64;
+    if (v - 0.5) * (p - 0.5) <= 0.0 {
+        plain
+    } else if (v - 0.5).abs() <= (p - 0.5).abs() {
+        1.0 + (tempo - 1.0) * (v - 0.5) / (p - 0.5)
+    } else {
+        tempo + (v - p) * 2.0 * range
+    }
+}
+
+/// The curve a range change to `range` leaves a tempo fader at `p` on, with
+/// its deck on it at `tempo`: none where the new range puts the tempo there
+/// anyway, or the tempo is 0% (the fader is in the middle). The tempo is on
+/// the fader's side of 0%, so the middle can stay 0% without a jump.
+fn curve_through(p: f32, tempo: f64, range: f64) -> Option<(f32, f64)> {
+    let side = p as f64 - 0.5;
+    let plain = 1.0 + side * 2.0 * range;
+    ((plain - tempo).abs() >= ON_FADER && side * (tempo - 1.0) > 0.0).then_some((p, tempo))
+}
+
+/// A 7-bit tempo fader's reading (0..127) as 0..1, with its middle, 64,
+/// exactly at 0.5: below it in 64 steps, above it in 63, as Mixxx reads
+/// one. Read as 64 / 127, the middle would be +0.06% on a ±8% range and
+/// +0.8% on ±100%. (A 14-bit fader's middle, 8192, is within 0.01%.)
+fn centred(raw: u8) -> f32 {
+    if raw <= 64 {
+        raw as f32 / 128.0
+    } else {
+        0.5 + (raw - 64) as f32 / 126.0
+    }
+}
+
 const BEND: f64 = 0.04;
 /// Ticks a position may always jump by (see [`MidiEngine::position`]).
 const SMALLEST_JUMP: f64 = 64.0;
@@ -2044,12 +2209,12 @@ const PRESS_US: i64 = 15_000;
 const KEY_HOLD_US: i64 = 500_000;
 
 impl MidiEngine {
-    pub fn new(mapping: Mapping, tempo_range: f64) -> Self {
+    pub fn new(mapping: Mapping, tempo_ranges: impl TempoRanges) -> Self {
         Self {
             learn: None,
             learn_adds: false,
             wizard: None,
-            tempo_range,
+            tempo_ranges: tempo_ranges.per_deck(),
             quantize_loops: true,
             last_message: None,
             card: ControllerCard::default(),
@@ -2322,8 +2487,53 @@ impl MidiEngine {
     /// Tempo the hardware tempo fader is physically set to, if we've seen it
     /// (with several, the one moved last).
     pub fn hardware_tempo(&self, deck: u8) -> Option<f64> {
-        let v = self.moved_last(Target::Tempo { deck })?.last_hw?;
-        Some(1.0 + (v as f64 - 0.5) * 2.0 * self.tempo_range)
+        let t = self.moved_last(Target::Tempo { deck })?;
+        Some(fader_at(self.tempo_range(deck), t.curve, t.last_hw?))
+    }
+
+    /// Deck `deck`'s tempo fader range: 0.08 is ±8%.
+    pub fn tempo_range(&self, deck: u8) -> f64 {
+        self.tempo_ranges
+            .get(deck as usize)
+            .copied()
+            .unwrap_or(DEFAULT_TEMPO_RANGE)
+    }
+
+    /// Give deck `deck`'s tempo fader the range `range`, with the room as
+    /// it is in `room`. Returns whether it changed.
+    ///
+    /// The deck's tempo never moves for it. A fader that was on the tempo
+    /// stays on it, and moving it works from there: towards the middle it
+    /// still takes the tempo to 0% (at the old range's rate), and away from
+    /// it the new range carries on from the tempo the deck has. Once the
+    /// fader reaches the middle, the new range is all there is. A fader that
+    /// was off the tempo (SYNC, SHIFT + tempo fader, the partner) stays off
+    /// it, and moves the tempo by as much as it moves, at the new range. So
+    /// at ±8% a fader at +4% (three quarters of the way up), switched to
+    /// ±50%, still plays +4%; nudged up, the tempo rises from +4% as fast
+    /// as ±50% goes; back in the middle it's 0%.
+    pub fn set_tempo_range(&mut self, deck: u8, range: f64, room: &RoomState) -> bool {
+        let d = deck as usize;
+        let (Some(&old), Some(st)) = (self.tempo_ranges.get(d), room.decks.get(d)) else {
+            return false;
+        };
+        if !range.is_finite() || range <= 0.0 || range == old {
+            return false;
+        }
+        let tempo = st.tempo;
+        for t in self
+            .takeover
+            .get_mut(&Target::Tempo { deck })
+            .into_iter()
+            .flatten()
+        {
+            let Some(p) = t.last_hw else { continue };
+            let on = (fader_at(old, t.curve, p) - tempo).abs() < ON_FADER;
+            t.curve = curve_through(p, tempo, range).filter(|_| on);
+            t.past_limit = 0.0;
+        }
+        self.tempo_ranges[d] = range;
+        true
     }
 
     /// Targets whose hardware control hasn't "picked up" the room value yet:
@@ -2856,6 +3066,12 @@ impl MidiEngine {
                     deck,
                     bend: if down { BEND } else { 0.0 },
                 })),
+                Target::TempoRangeDown { deck } | Target::TempoRangeUp { deck } if down => {
+                    let up = matches!(target, Target::TempoRangeUp { .. });
+                    let range = step_tempo_range(self.tempo_range(deck), up);
+                    self.set_tempo_range(deck, range, room);
+                    out.push(MidiOut::TempoRange { deck, range });
+                }
                 Target::Load { deck } if down => out.push(MidiOut::LoadSelected(deck)),
                 Target::Eject { deck } if down => out.push(MidiOut::Action(Action::Eject { deck })),
                 Target::BrowsePress if down => out.push(MidiOut::BrowsePress),
@@ -3243,6 +3459,16 @@ impl MidiEngine {
                         // or down: Tandem's level stays where it is.
                         continue;
                     }
+                    let tempo =
+                        matches!(b.target, Target::Tempo { .. } | Target::TempoShift { .. });
+                    let v = match raw7 {
+                        Some(raw)
+                            if tempo && !self.hires.contains(&(trig.channel, trig.number)) =>
+                        {
+                            centred(raw)
+                        }
+                        _ => v,
+                    };
                     let v = if b.invert { 1.0 - v } else { v };
                     let fine = raw7.is_none() && trig.kind == MidiKind::Cc;
                     if let Target::Tempo { deck } = b.target {
@@ -3281,11 +3507,10 @@ impl MidiEngine {
                     if !self.pickup(b.target, trig, v, current) {
                         continue;
                     }
-                    let range = self.tempo_range;
                     out.push(match b.target {
                         Target::Tempo { deck } => MidiOut::Action(Action::Tempo {
                             deck,
-                            tempo: 1.0 + (v as f64 - 0.5) * 2.0 * range,
+                            tempo: fader_at(self.tempo_range(deck), None, v),
                         }),
                         Target::Volume { deck } => MidiOut::Action(Action::Volume { deck, v }),
                         Target::Eq { deck, band } => MidiOut::Action(Action::Eq { deck, band, v }),
@@ -3315,8 +3540,9 @@ impl MidiEngine {
     ///   is. SHIFT + SYNC puts the deck back on the fader.
     ///
     /// So a DJ who runs out of travel can SHIFT-move the fader back and keep
-    /// going the same way, as far as the room's limit (±50%), past the
-    /// fader's own range. Whether the deck is on the fader is judged by
+    /// going the same way, as far as the room's limit (stopped to double
+    /// speed), past the fader's own range. Whether the deck is on the fader
+    /// is judged by
     /// where the fader was before this move: a quick move whose new reading
     /// happens to land on the deck's tempo mustn't grab it (and throw away
     /// what SHIFT gained). The deck is back on the fader only when SHIFT
@@ -3340,6 +3566,12 @@ impl MidiEngine {
     /// way: its first reading (`fine`: the fine half of one) only says where
     /// it is, so a second fader, or one fader on two messages, never makes
     /// the tempo jump either.
+    ///
+    /// A range change leaves the deck on the fader if it was, without moving
+    /// the tempo (see [`MidiEngine::set_tempo_range`]): until the fader
+    /// reaches the middle, it takes the tempo there to 0% and works at the
+    /// new range beyond where it was. Off the fader, the curve that made is
+    /// forgotten, and the fader works at its range.
     fn tempo_fader(
         &mut self,
         deck: u8,
@@ -3348,53 +3580,65 @@ impl MidiEngine {
         fine: bool,
         room: &RoomState,
     ) -> Option<f64> {
-        /// Closer than this (0.05%) counts as "on the fader".
-        const MATCH: f64 = 0.0005;
-        let range = self.tempo_range;
-        let at = |v: f32| 1.0 + (v as f64 - 0.5) * 2.0 * range;
+        let range = self.tempo_range(deck);
+        let plain = |v: f32| fader_at(range, None, v);
         let d = room.decks.get(deck as usize)?;
         let current = d.tempo;
         let target = Target::Tempo { deck };
         let untouched = !d.tempo_set && !self.set_here(target);
         let t = self.heard(target, trig);
         let prev = t.last_hw.replace(v);
+        // Where it was is stale: so is where a range change left it.
         if t.relearn > 0 {
             t.relearn -= 1;
             t.relearn_fine = t.relearn == 0 && !fine;
+            t.curve = None;
             return None;
         }
         if (std::mem::take(&mut t.relearn_fine) && fine) || t.back {
             t.relearn_fine = !fine;
             t.past_limit = 0.0;
+            t.curve = None;
             return None;
         }
         let past_limit = std::mem::take(&mut t.past_limit);
-        let hw = at(v);
+        let curve = t.curve;
+        let mut hw = fader_at(range, curve, v);
         let next = match prev {
-            Some(p) if (at(p) - current).abs() < MATCH => hw,
+            Some(p) if (fader_at(range, curve, p) - current).abs() < ON_FADER => {
+                // At or past the middle, the fader has made up for a range
+                // change: the range alone from here.
+                if curve.is_some_and(|(c, _)| (v - 0.5) * (c - 0.5) <= 0.0) {
+                    t.curve = None;
+                }
+                hw
+            }
             // First reading from this fader: it takes the deck if it's
             // already there or nobody has touched the deck; otherwise we
             // only learn where it is.
-            None if (hw - current).abs() < MATCH => hw,
+            None if (hw - current).abs() < ON_FADER => hw,
             None if untouched && (current - 1.0).abs() < 1e-9 => hw,
             None => {
                 t.relearn_fine = !fine;
                 return None;
             }
             Some(p) => {
+                // Off the tempo, the fader works by its range alone.
+                t.curve = None;
+                hw = plain(v);
                 // Held at the limit, the fader may run on past it by up to
                 // one coarse step (1/128 of its travel), taken up first on
                 // the way back. A 14-bit fader's coarse half arrives before
                 // its fine half, and that dip and return mustn't creep the
                 // tempo off the limit while the DJ pushes against it.
-                let at_limit = current <= 0.5 || current >= 1.5;
-                let want = current + hw - at(p) + if at_limit { past_limit } else { 0.0 };
-                let next = want.clamp(0.5, 1.5);
+                let at_limit = current <= TEMPO_MIN || current >= TEMPO_MAX;
+                let want = current + hw - plain(p) + if at_limit { past_limit } else { 0.0 };
+                let next = want.clamp(TEMPO_MIN, TEMPO_MAX);
                 let step = 2.0 * range / 128.0;
                 t.past_limit = (want - next).clamp(-step, step);
                 // Caught up with a tempo held at the limit: on the fader
                 // from here (snapped, so rounding can't build up).
-                if (next - hw).abs() < MATCH {
+                if (next - hw).abs() < ON_FADER {
                     t.past_limit = 0.0;
                     hw
                 } else {
@@ -3544,6 +3788,7 @@ impl MidiEngine {
             let t = self.control(target, fader);
             t.last_hw = None;
             t.past_limit = 0.0;
+            t.curve = None;
             t.relearn = if hires { 2 } else { 1 };
             t.relearn_fine = false;
         }
@@ -3553,7 +3798,7 @@ impl MidiEngine {
     fn current(&self, target: Target, room: &RoomState, local: &LocalParams) -> f32 {
         match target {
             Target::Tempo { deck } => {
-                ((room.decks[deck as usize].tempo - 1.0) / (2.0 * self.tempo_range) + 0.5)
+                ((room.decks[deck as usize].tempo - 1.0) / (2.0 * self.tempo_range(deck)) + 0.5)
                     .clamp(0.0, 1.0) as f32
             }
             Target::Volume { deck } => room.decks[deck as usize].volume,
@@ -4168,6 +4413,13 @@ fn denon_sc_live_4(device: &str) -> Mapping {
             RelMode::Absolute14 { fine: 0x31 };
         m.bind(Trigger::note(ch, 0x1D), Target::BendDown { deck });
         m.bind(Trigger::note(ch, 0x1E), Target::BendUp { deck });
+        // SHIFT + PITCH BEND −/+ make the pitch fader reach less far or
+        // further, as on the unit without a computer (Engine OS's guide) and
+        // in Mixxx's mapping, which stops at the ends too.
+        m.bind(Trigger::note(ch, 0x1D), Target::TempoRangeDown { deck })
+            .shift = true;
+        m.bind(Trigger::note(ch, 0x1E), Target::TempoRangeUp { deck })
+            .shift = true;
         // The pitch fader's coarse half (its fine half, CC 0x4B, isn't on
         // CC 0x1F + 32, so Tandem reads it as 7-bit). Its value rises
         // towards +, as on Pioneers.
@@ -4987,34 +5239,34 @@ mod tests {
         let mut e = MidiEngine::new(pioneer_ddj("DDJ-FLX6", "test", 4, 2048.0), 0.08);
         let mut room = RoomState::default();
         // Top to bottom, SHIFT back to the top, again and again: 16% a
-        // time, down to the room's -50%, and no further.
+        // time, down to the room's limit (stopped), and no further.
         drive(&mut e, &mut room, &fader(0, 0x00, TOP, TOP, 1));
         assert!((room.decks[0].tempo - 1.08).abs() < 1e-9);
-        for want in [0.92, 0.76, 0.60, 0.5, 0.5] {
+        for want in [0.92, 0.76, 0.60, 0.44, 0.28, 0.12, 0.0, 0.0] {
             let tempos = tempo_after_pairs(&mut e, &mut room, 0, &fader(0, 0x00, TOP, BOTTOM, 20));
-            assert!(tempos.iter().all(|&t| t >= 0.5));
+            assert!(tempos.iter().all(|&t| t >= TEMPO_MIN));
             assert!((room.decks[0].tempo - want).abs() < 1e-9, "{want}");
             drive(&mut e, &mut room, &fader(0, 0x05, BOTTOM, TOP, 20));
         }
         // Pushing on against the limit, with the fine halves all over the
         // place, leaves the tempo exactly there.
         let pushed = tempo_after_pairs(&mut e, &mut room, 0, &fader(0, 0x00, TOP, BOTTOM, 37));
-        assert!(pushed.iter().all(|&t| t == 0.5), "{pushed:?}");
+        assert!(pushed.iter().all(|&t| t == TEMPO_MIN), "{pushed:?}");
         drive(&mut e, &mut room, &fader(0, 0x05, BOTTOM, TOP, 20));
         // Coming back starts at once: the moves past the limit aren't owed
         // back (beyond one coarse step, 1/128 of the fader's travel).
         let up_1pct = (TOP as f64 - 0.01 / 0.16 * 16383.0).round() as u16;
         drive(&mut e, &mut room, &fader(0, 0x00, TOP, up_1pct, 1));
-        assert_eq!(room.decks[0].tempo, 0.5);
+        assert_eq!(room.decks[0].tempo, TEMPO_MIN);
         drive(&mut e, &mut room, &fader(0, 0x00, up_1pct, TOP, 1));
-        assert!((room.decks[0].tempo - 0.51).abs() < 1e-4);
-        // The same upwards, to +50%.
+        assert!((room.decks[0].tempo - 0.01).abs() < 1e-4);
+        // The same upwards, to double speed.
         drive(&mut e, &mut room, &fader(0, 0x05, TOP, BOTTOM, 20));
-        for _ in 0..8 {
+        for _ in 0..14 {
             drive(&mut e, &mut room, &fader(0, 0x00, BOTTOM, TOP, 20));
             drive(&mut e, &mut room, &fader(0, 0x05, TOP, BOTTOM, 20));
         }
-        assert_eq!(room.decks[0].tempo, 1.5);
+        assert_eq!(room.decks[0].tempo, TEMPO_MAX);
     }
 
     #[test]
@@ -5218,7 +5470,8 @@ mod tests {
         sync_and_off(&mut seven);
         assert!(drive(&mut e, &mut seven, &[[0xB4, 0x1F, 90]]).is_empty());
         drive(&mut e, &mut seven, &[[0xB4, 0x1F, 91], [0xB4, 0x1F, 92]]);
-        assert!((seven.decks[0].tempo - 1.0 - 2.0 / 127.0 * 0.16).abs() < 1e-6);
+        let moved = (centred(92) - centred(90)) as f64 * 0.16;
+        assert!((seven.decks[0].tempo - 1.0 - moved).abs() < 1e-6);
     }
 
     #[test]
@@ -5486,7 +5739,7 @@ mod tests {
         let mut room = RoomState::default();
         drive(&mut e, &mut room, &[[0xb0, 0x1F, 64]]);
         drive(&mut e, &mut room, &[[0xb0, 0x1F, 30]]);
-        let want = 1.0 + (30.0 / 127.0 - 0.5) * 0.16;
+        let want = 1.0 + (centred(30) as f64 - 0.5) * 0.16;
         assert!((room.decks[0].tempo - want).abs() < 1e-6);
     }
 
@@ -6512,7 +6765,7 @@ mod tests {
         let [MidiOut::Action(Action::Tempo { deck: 2, tempo })] = out[..] else {
             panic!("{out:?}");
         };
-        let moved = 2.0 / 127.0 * 0.16;
+        let moved = (centred(118) - centred(116)) as f64 * 0.16;
         assert!((tempo - (1.03 - moved)).abs() < 1e-6, "{tempo}");
     }
 
@@ -6925,7 +7178,9 @@ mod tests {
         let preset = builtin_preset("SC LIVE 4").unwrap();
         let mut plain = sc_live_4_preset_14();
         plain.jog_ticks_per_rev = Some(1012.0);
-        assert_eq!(plain.upgrade_from(&preset), 8);
+        // 8 for KEY LOCK, and 8 for SHIFT + PITCH BEND (the tempo range),
+        // which came with preset 15 too.
+        assert_eq!(plain.upgrade_from(&preset), 8 + 8);
         assert_eq!(lacks(&preset, &plain), [] as [String; 0]);
         assert_eq!(lacks(&plain, &preset), [] as [String; 0]);
         assert_eq!(plain.preset_version, PRESET_VERSION);
@@ -6953,7 +7208,8 @@ mod tests {
                 .bind(Trigger::note(4, 0x22), Target::Reloop { deck })
                 .layered = true;
         }
-        assert_eq!(custom.upgrade_from(&preset), 4, "the right side's");
+        // The right side's, and the 8 tempo range bindings of preset 15.
+        assert_eq!(custom.upgrade_from(&preset), 4 + 8, "the right side's");
         let mut e = MidiEngine::new(custom, 0.08);
         for deck in [0, 2] {
             assert_eq!(tap(&mut e, 0x94, 0x22), act(Action::Reloop { deck }));
@@ -7222,7 +7478,7 @@ mod tests {
         let mut e = sc_live_4();
         let mut room = RoomState::default();
         let local = LocalParams::default();
-        let at = |v: u8| 1.0 + ((v as f32 / 127.0) as f64 - 0.5) * 0.16;
+        let at = |v: u8| 1.0 + (centred(v) as f64 - 0.5) * 0.16;
         let tempo = |out: Vec<MidiOut>| match out[..] {
             [MidiOut::Action(Action::Tempo { deck: 0, tempo })] => tempo,
             ref other => panic!("{other:?}"),
@@ -7237,6 +7493,330 @@ mod tests {
         let next = tempo(e.handle(&[0xB4, 0x1F, 72], &room, &local));
         let want = at(96) + at(72) - at(64);
         assert!((next - want).abs() < 1e-9, "{next} vs {want}");
+    }
+
+    /// SHIFT + PITCH BEND −/+ on the SC Live 4: the deck's tempo range, a
+    /// step at a time, stopping at the ends.
+    fn ranges(out: Vec<MidiOut>) -> Vec<(u8, f64)> {
+        out.into_iter()
+            .map(|o| match o {
+                MidiOut::TempoRange { deck, range } => (deck, range),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sc_live_4_shift_pitch_bend_steps_the_tempo_range() {
+        let mut e = sc_live_4();
+        let shift = |e: &mut MidiEngine, on: bool| send(e, [0x94, 0x1C, if on { 0x7F } else { 0 }]);
+        shift(&mut e, true);
+        let mut up = vec![];
+        for _ in 0..6 {
+            up.extend(ranges(tap(&mut e, 0x94, 0x1E)));
+        }
+        let want = [0.10, 0.16, 0.25, 0.50, 1.00, 1.00].map(|r| (0, r));
+        assert_eq!(up, want, "up to ±100% and no further");
+        let mut down = vec![];
+        for _ in 0..8 {
+            down.extend(ranges(tap(&mut e, 0x94, 0x1D)));
+        }
+        let want = [0.50, 0.25, 0.16, 0.10, 0.08, 0.06, 0.06, 0.06].map(|r| (0, r));
+        assert_eq!(down, want, "down to ±6% and no further");
+        assert_eq!(e.tempo_range(0), 0.06);
+        // The right side's is deck B's; the other decks keep theirs.
+        assert_eq!(ranges(tap(&mut e, 0x95, 0x1E)), [(1, 0.10)]);
+        assert_eq!(
+            (1..4).map(|d| e.tempo_range(d)).collect::<Vec<_>>(),
+            [0.10, 0.08, 0.08]
+        );
+        // Without SHIFT the buttons bend, as before.
+        shift(&mut e, false);
+        assert_eq!(
+            tap(&mut e, 0x94, 0x1E),
+            [
+                MidiOut::Action(Action::Bend {
+                    deck: 0,
+                    bend: BEND
+                }),
+                MidiOut::Action(Action::Bend { deck: 0, bend: 0.0 }),
+            ]
+        );
+        // After DECK, the left side's are deck C's.
+        tap(&mut e, 0x94, 0x1F);
+        shift(&mut e, true);
+        assert_eq!(ranges(tap(&mut e, 0x94, 0x1D)), [(2, 0.06)]);
+        assert_eq!((e.tempo_range(0), e.tempo_range(2)), (0.06, 0.06));
+        // One engine for every deck's range, or one each.
+        let e = MidiEngine::new(Mapping::empty("test"), [0.06, 0.08, 0.5, 1.0]);
+        assert_eq!(
+            (0..4).map(|d| e.tempo_range(d)).collect::<Vec<_>>(),
+            [0.06, 0.08, 0.5, 1.0]
+        );
+    }
+
+    #[test]
+    fn tempo_range_buttons_can_be_learned() {
+        let room = RoomState::default();
+        let local = LocalParams::default();
+        let mut e = MidiEngine::new(Mapping::empty("test"), 0.08);
+        e.learn = Some(Target::TempoRangeUp { deck: 1 });
+        let out = e.handle(&[0x91, 0x40, 0x7F], &room, &local);
+        assert!(
+            matches!(&out[..], [MidiOut::Learned(b)] if b.trigger == Trigger::note(1, 0x40)),
+            "{out:?}"
+        );
+        e.handle(&[0x91, 0x40, 0x00], &room, &local);
+        assert_eq!(ranges(tap(&mut e, 0x91, 0x40)), [(1, 0.10)]);
+        assert!(Target::all().contains(&Target::TempoRangeDown { deck: 3 }));
+        assert_eq!(
+            Target::TempoRangeUp { deck: 0 }.label(),
+            "Deck A · Tempo fader range + (tempo stays)"
+        );
+        assert_eq!(Target::TempoRangeDown { deck: 2 }.part(), Part::Tempo);
+    }
+
+    /// Plays the SC Live 4's pitch fader (7-bit, on the left side), one
+    /// reading at a time, into `room`: the tempo after each.
+    fn pitch(e: &mut MidiEngine, room: &mut RoomState, values: &[u8]) -> Vec<f64> {
+        values
+            .iter()
+            .map(|&v| {
+                drive(e, room, &[[0xB4, 0x1F, v]]);
+                room.decks[0].tempo
+            })
+            .collect()
+    }
+
+    /// The same tempos, give or take rounding.
+    fn close(a: &[f64], b: &[f64]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9)
+    }
+
+    #[test]
+    fn a_tempo_range_change_never_moves_the_tempo() {
+        let mut e = sc_live_4();
+        let mut room = RoomState::default();
+        let shift_bend = |e: &mut MidiEngine, room: &RoomState, note: u8| {
+            let local = LocalParams::default();
+            e.handle(&[0x94, 0x1C, 0x7F], room, &local);
+            let out = e.handle(&[0x94, note, 0x7F], room, &local);
+            e.handle(&[0x94, note, 0x00], room, &local);
+            e.handle(&[0x94, 0x1C, 0x00], room, &local);
+            assert!(matches!(out[..], [MidiOut::TempoRange { .. }]), "{out:?}");
+        };
+        let at = |range: f64, v: u8| 1.0 + (centred(v) as f64 - 0.5) * 2.0 * range;
+        // The middle is 0%, on any range.
+        drive(&mut e, &mut room, &[[0xB4, 0x1F, 64]]);
+        assert_eq!(room.decks[0].tempo, 1.0);
+        // ±8%, three quarters of the way up: about +4%.
+        pitch(&mut e, &mut room, &[70, 80, 90, 96]);
+        let four = at(0.08, 96);
+        assert!((room.decks[0].tempo - four).abs() < 1e-9);
+        assert!((four - 1.04).abs() < 0.001, "{four}");
+        // To ±50%: the tempo stays, and the fader still says so.
+        for _ in 0..4 {
+            shift_bend(&mut e, &room, 0x1E);
+        }
+        assert_eq!(e.tempo_range(0), 0.5);
+        assert_eq!(room.decks[0].tempo, four);
+        assert!((e.hardware_tempo(0).unwrap() - four).abs() < 1e-12);
+        // Up a little: it rises from +4%, at ±50%'s pace.
+        let up = pitch(&mut e, &mut room, &[97, 98]);
+        let step = (centred(97) - centred(96)) as f64 * 1.0;
+        assert!((up[0] - (four + step)).abs() < 1e-9, "{up:?}");
+        assert!((up[1] - (four + 2.0 * step)).abs() < 1e-9, "{up:?}");
+        // Back down: +4% where it was, then ±8%'s steps to exactly 0% in
+        // the middle.
+        let down = pitch(&mut e, &mut room, &(64..=97).rev().collect::<Vec<u8>>());
+        assert!((down[1] - four).abs() < 1e-9, "{down:?}");
+        assert_eq!(*down.last().unwrap(), 1.0);
+        let most = down.windows(2).map(|w| w[0] - w[1]).fold(0.0, f64::max);
+        assert!(most <= step + 1e-9, "{most}");
+        assert!(down[2..]
+            .windows(2)
+            .all(|w| w[0] - w[1] <= 0.16 / 126.0 + 1e-7));
+        // From the middle on, it's ±50% all the way.
+        assert_eq!(
+            pitch(&mut e, &mut room, &[80, 96]),
+            [at(0.5, 80), at(0.5, 96)]
+        );
+        assert_eq!(pitch(&mut e, &mut room, &[32]), [at(0.5, 32)]);
+
+        // Back to ±8% from +25% (more than ±8% reaches): it stays +25%,
+        // rises from there at ±8%'s pace, and is 0% in the middle.
+        let quarter = pitch(&mut e, &mut room, &[64, 80, 96])[2];
+        for _ in 0..4 {
+            shift_bend(&mut e, &room, 0x1D);
+        }
+        assert_eq!((e.tempo_range(0), room.decks[0].tempo), (0.08, quarter));
+        let up = pitch(&mut e, &mut room, &[100])[0];
+        assert!((up - quarter - (centred(100) - centred(96)) as f64 * 0.16).abs() < 1e-9);
+        let back = pitch(&mut e, &mut room, &[96, 80, 64]);
+        assert!(
+            close(&back, &[quarter, 1.0 + (quarter - 1.0) / 2.0, 1.0]),
+            "{back:?}"
+        );
+        // Below the middle the same, the other way round.
+        pitch(&mut e, &mut room, &[32]);
+        let minus = at(0.08, 32);
+        assert_eq!(room.decks[0].tempo, minus);
+        shift_bend(&mut e, &room, 0x1E);
+        shift_bend(&mut e, &room, 0x1E);
+        assert_eq!((e.tempo_range(0), room.decks[0].tempo), (0.16, minus));
+        let down = pitch(&mut e, &mut room, &[31])[0];
+        assert!((down - minus + (centred(32) - centred(31)) as f64 * 0.32).abs() < 1e-9);
+        let back = pitch(&mut e, &mut room, &[32, 64]);
+        assert!(close(&back, &[minus, 1.0]), "{back:?}");
+    }
+
+    #[test]
+    fn off_the_tempo_a_range_change_leaves_the_fader_moving_it_relatively() {
+        let mut e = sc_live_4();
+        let mut room = RoomState::default();
+        // The fader at about +4%, the deck put back to 0% by someone else.
+        pitch(&mut e, &mut room, &[64, 80, 96]);
+        partner(
+            &mut room,
+            Action::Tempo {
+                deck: 0,
+                tempo: 1.0,
+            },
+        );
+        e.set_tempo_range(0, 0.5, &room);
+        // Moves by as much as the fader does, at the new range: the middle
+        // isn't 0%, as after SYNC off.
+        let moved = pitch(&mut e, &mut room, &[97, 64]);
+        assert!((moved[0] - 1.0 - (centred(97) - centred(96)) as f64).abs() < 1e-9);
+        assert!((moved[1] - (1.0 - (centred(96) - 0.5) as f64)).abs() < 1e-9);
+        // A range change with the fader in the middle leaves it as it is:
+        // the new range all the way.
+        let mut e = sc_live_4();
+        let mut room = RoomState::default();
+        pitch(&mut e, &mut room, &[64]);
+        e.set_tempo_range(0, 1.0, &room);
+        assert_eq!(
+            pitch(&mut e, &mut room, &[65, 0, 127]),
+            [1.0 + (centred(65) as f64 - 0.5) * 2.0, TEMPO_MIN, TEMPO_MAX]
+        );
+    }
+
+    /// With ±100%, the fader's ends are the room's limits: stopped and
+    /// double speed, and its middle is still 0%.
+    #[test]
+    fn a_hundred_percent_range_goes_from_stopped_to_double_speed() {
+        let mut e = MidiEngine::new(builtin_preset("SC LIVE 4").unwrap(), 1.0);
+        let mut room = RoomState::default();
+        assert_eq!(
+            pitch(&mut e, &mut room, &[64, 0, 127, 64]),
+            [1.0, TEMPO_MIN, TEMPO_MAX, 1.0]
+        );
+        // SHIFT + fader down, then on down: no further than stopped.
+        pitch(&mut e, &mut room, &[0]);
+        e.handle(&[0x94, 0x1C, 0x7F], &room, &LocalParams::default());
+        pitch(&mut e, &mut room, &[64]);
+        e.handle(&[0x94, 0x1C, 0x00], &room, &LocalParams::default());
+        assert_eq!(pitch(&mut e, &mut room, &[32, 0]), [TEMPO_MIN, TEMPO_MIN]);
+        assert_eq!(e.hardware_tempo(0), Some(TEMPO_MIN));
+        // SHIFT + SYNC puts the deck back where the fader is: stopped.
+        let local = LocalParams::default();
+        e.handle(&[0x94, 0x1C, 0x7F], &room, &local);
+        let out = e.handle(&[0x94, 0x08, 0x7F], &room, &local);
+        assert_eq!(
+            out[1],
+            MidiOut::Action(Action::Tempo {
+                deck: 0,
+                tempo: TEMPO_MIN
+            })
+        );
+        // And a 14-bit fader at ±100%: its middle is within 0.01%.
+        let mut e = MidiEngine::new(builtin_preset("DDJ-FLX6").unwrap(), 1.0);
+        let mut room = RoomState::default();
+        drive(&mut e, &mut room, &fader(0, 0x00, CENTRE, CENTRE, 1));
+        assert!((room.decks[0].tempo - 1.0).abs() < 1e-4);
+        drive(&mut e, &mut room, &fader(0, 0x00, CENTRE, BOTTOM, 20));
+        assert_eq!(room.decks[0].tempo, TEMPO_MIN);
+        drive(&mut e, &mut room, &fader(0, 0x00, BOTTOM, TOP, 40));
+        assert_eq!(room.decks[0].tempo, TEMPO_MAX);
+    }
+
+    /// Saved with preset 14: SHIFT + PITCH BEND comes by itself, where the
+    /// DJ has PITCH BEND, unless they use SHIFT + that button already.
+    #[test]
+    fn saved_sc_live_4_mappings_gain_tempo_ranges() {
+        let preset = builtin_preset("SC LIVE 4").unwrap();
+        let plain_ranges = |m: &Mapping| {
+            m.bindings
+                .iter()
+                .filter(|b| b.is_shift_range())
+                .map(|b| (b.trigger, b.target, b.layered))
+                .collect::<Vec<_>>()
+        };
+        // Untouched: the preset as it is now, once.
+        let mut plain = sc_live_4_preset_14();
+        assert!(plain_ranges(&plain).is_empty());
+        // 8 for the tempo ranges, and 8 for KEY LOCK (and SHIFT + it), which
+        // came with preset 15 too.
+        assert_eq!(plain.upgrade_from(&preset), 8 + 8);
+        assert_eq!(lacks(&preset, &plain), [] as [String; 0]);
+        assert_eq!(lacks(&plain, &preset), [] as [String; 0]);
+        assert_eq!(plain.preset_version, PRESET_VERSION);
+        assert_eq!(plain.upgrade_from(&preset), 0, "only once");
+        assert_eq!(plain_ranges(&preset).len(), 8);
+
+        // The left PITCH BEND − moved to another button, its own one used
+        // for something else, and SHIFT + the right PITCH BEND + learned for
+        // something of the DJ's: all kept.
+        let moved = Trigger::note(4, 0x06);
+        let mut custom = sc_live_4_preset_14();
+        for b in &mut custom.bindings {
+            if matches!(b.target, Target::BendDown { deck: 0 | 2 }) {
+                b.trigger = moved;
+            }
+        }
+        custom.bind(Trigger::note(4, 0x1D), Target::LoopHalve { deck: 0 });
+        custom
+            .bind(Trigger::note(5, 0x1E), Target::BrowseBack)
+            .shift = true;
+        custom.jog_ticks_per_rev = Some(1012.0);
+        custom.upgrade_from(&preset);
+        assert_eq!(custom.jog_ticks_per_rev, Some(1012.0));
+        let mut e = MidiEngine::new(custom, 0.08);
+        let room = RoomState::default();
+        let local = LocalParams::default();
+        e.handle(&[0x95, 0x1C, 0x7F], &room, &local);
+        for deck in [0, 2] {
+            assert_eq!(
+                ranges(tap(&mut e, 0x94, 0x06)),
+                [(deck, 0.06)],
+                "deck {deck}"
+            );
+            assert_eq!(ranges(tap(&mut e, 0x94, 0x1E)), [(deck, 0.08)]);
+            // SHIFT + the LOOP ½ button: LOOP ½, as before.
+            assert_eq!(tap(&mut e, 0x94, 0x1D), act(Action::LoopHalve { deck: 0 }));
+            assert_eq!(tap(&mut e, 0x95, 0x1E), [MidiOut::BrowseBack]);
+            assert_eq!(ranges(tap(&mut e, 0x95, 0x1D)), [(deck + 1, 0.06)]);
+            e.handle(&[0x95, 0x1C, 0x00], &room, &local);
+            tap(&mut e, 0x94, 0x1F);
+            tap(&mut e, 0x95, 0x1F);
+            e.handle(&[0x95, 0x1C, 0x7F], &room, &local);
+        }
+        // Without SHIFT, the moved button still bends.
+        e.handle(&[0x95, 0x1C, 0x00], &room, &local);
+        assert_eq!(
+            send(&mut e, [0x94, 0x06, 0x7F]),
+            act(Action::Bend {
+                deck: 0,
+                bend: -BEND
+            })
+        );
+
+        // A saved mapping from before the preset, adopted: the preset's.
+        let mut old = sc_live_4_preset_13();
+        old.preset = None;
+        old.preset_version = 0;
+        assert!(old.adopt(&preset));
+        assert_eq!(plain_ranges(&old), plain_ranges(&preset));
     }
 
     #[test]
@@ -8718,11 +9298,11 @@ mod tests {
         assert_eq!(play(&mut e, &mut room, &mut t, 5, &knob4(0, 0)), []);
         let step = 0.16 / 127.0 + 1e-6;
         assert!(biggest_step(&mut e, &mut room, &mut t, &knob4(1, 20)) < step);
-        let want = first + 20.0 * 0.16 / 127.0;
+        let want = first + 20.0 * 0.16 / 128.0;
         assert!((room.decks[0].tempo - want).abs() < 1e-6);
         // SHIFT + SYNC goes to the one moved last.
         let hw = e.hardware_tempo(0).unwrap();
-        assert!((hw - (1.0 + (20.0 / 127.0 - 0.5) * 0.16)).abs() < 1e-6);
+        assert!((hw - (1.0 + (centred(20) as f64 - 0.5) * 0.16)).abs() < 1e-6);
         // Back on the first, which hasn't moved since: no jump either way
         // (the fader's own steps are far smaller than the 8% between them).
         t += 2_000_000;
@@ -8746,7 +9326,7 @@ mod tests {
             .flat_map(|(a, b)| [a[0], a[1], b])
             .collect();
         play(&mut e, &mut room, &mut t, 3, &mixed);
-        let want = before + (1000.0 / 16383.0 + 20.0 / 127.0) * 0.16;
+        let want = before + (1000.0 / 16383.0 + 20.0 / 128.0) * 0.16;
         assert!((room.decks[0].tempo - want).abs() < 1e-4);
         // SHIFT + SYNC, with the second moved last, and the deck is on it.
         play(
@@ -8756,10 +9336,10 @@ mod tests {
             5,
             &[[0x90, FLX6_SHIFT_SYNC, 127]],
         );
-        let at = |v: f64| 1.0 + (v / 127.0 - 0.5) * 0.16;
-        assert!((room.decks[0].tempo - at(40.0)).abs() < 1e-6);
+        let at = |v: u8| 1.0 + (centred(v) as f64 - 0.5) * 0.16;
+        assert!((room.decks[0].tempo - at(40)).abs() < 1e-6);
         play(&mut e, &mut room, &mut t, 5, &knob4(41, 50));
-        assert!((room.decks[0].tempo - at(50.0)).abs() < 1e-6);
+        assert!((room.decks[0].tempo - at(50)).abs() < 1e-6);
     }
 
     #[test]

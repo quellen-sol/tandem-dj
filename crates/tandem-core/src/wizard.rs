@@ -2235,6 +2235,11 @@ impl Wizard {
                 }
             }
         }
+        // With a SHIFT of Tandem's, SHIFT + PITCH BEND makes the tempo fader
+        // reach less far or further, as on Denon's units: nothing to ask.
+        if m.bindings.iter().any(|b| b.target == Target::Shift) {
+            m.shift_bend_ranges();
+        }
         m
     }
 }
@@ -2582,7 +2587,10 @@ mod tests {
 
     #[test]
     fn a_denon_with_tandems_shift_and_pad_modes_is_learned_as_its_preset() {
-        let preset = sc_live_4_preset_13();
+        // Two decks, and SHIFT + PITCH BEND for the tempo range, which comes
+        // with Tandem's SHIFT unasked.
+        let mut preset = sc_live_4_preset_13();
+        assert_eq!(preset.shift_bend_ranges(), 4);
         let (w, refused) = learn(&preset, false, Setup::default());
         assert_eq!(refusals(&w, &refused), [] as [String; 0]);
         let made = w.finish();

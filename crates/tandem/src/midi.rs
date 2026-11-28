@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use tandem_core::mapping::{
     builtin_preset, mapping_key, DeckDisplayPace, Mapping, MidiEngine, MidiOut,
 };
+use tandem_core::model::DECKS;
 use tandem_core::session::SessionHandle;
 
 pub fn ports() -> Vec<String> {
@@ -65,8 +66,8 @@ pub struct Midi {
 pub type Tap = Arc<Mutex<Option<Vec<(Instant, Vec<u8>)>>>>;
 
 impl Midi {
-    pub fn new(tempo_range: f64, quantize_loops: bool) -> Self {
-        let mut engine = MidiEngine::new(Mapping::default(), tempo_range);
+    pub fn new(tempo_ranges: [f64; DECKS], quantize_loops: bool) -> Self {
+        let mut engine = MidiEngine::new(Mapping::default(), tempo_ranges);
         engine.quantize_loops = quantize_loops;
         Self {
             conn: None,

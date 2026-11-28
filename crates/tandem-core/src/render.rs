@@ -409,8 +409,12 @@ impl Player {
         // A record let go mid-spin plays like a scratch until it settles.
         let spinning = has_audio && st.spinning_at(ts);
         let scratching = (st.scratching || spinning) && has_audio;
+        // A deck its tempo has stopped (a ±100% tempo fader at its bottom)
+        // plays nothing: a read head standing still would hold one sample,
+        // and a stretcher fed nothing the last sound it heard.
+        let moving = st.rate() > 1e-6;
         let want_playing =
-            scratching || (st.playing && has_audio && model_pos < st.duration - 1e-3);
+            scratching || (st.playing && moving && has_audio && model_pos < st.duration - 1e-3);
         // Key lock / key shift go through the stretcher; scratching is always vinyl.
         let stretched = !scratching && (st.key_lock || st.key_shift != 0);
         let transpose = (st.pitch_ratio() * track_sr / out_sr) as f32;
@@ -2188,6 +2192,36 @@ mod tests {
         let vinyl = zero_crossings_hz(&render_deck(&a, false, 1.08, 2.0));
         assert!((locked - 440.0).abs() < 5.0, "key-locked pitch {locked} Hz");
         assert!((vinyl - 475.2).abs() < 5.0, "vinyl pitch {vinyl} Hz");
+    }
+
+    /// A ±100% tempo fader: at its bottom the deck stands still and is
+    /// silent, with key lock too (a stretcher fed nothing would hold the last
+    /// sound for ever); at its top it plays at double speed.
+    #[test]
+    fn tempo_0_is_silent_and_2_plays_at_double_speed() {
+        let frames: Vec<[i16; 2]> = (0..44_100 * 4)
+            .map(|i| {
+                let v = ((2.0 * std::f64::consts::PI * 440.0 * (i as f64 + 0.25) / 44_100.0).sin()
+                    * 12_000.0) as i16;
+                [v, v]
+            })
+            .collect();
+        let a = Arc::new(TrackAudio::new(TrackId([7; 32]), 44_100, frames));
+        for key_lock in [false, true] {
+            let out = render_deck(&a, key_lock, 0.0, 1.0);
+            let loudest = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            assert!(loudest < 1e-4, "key lock {key_lock}: {loudest}");
+        }
+        let hz = |x: &[f32]| {
+            let seg = &x[22_050..66_150];
+            assert!(seg.iter().all(|s| s.is_finite()));
+            let z = seg.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+            z as f64 / (seg.len() as f64 / 44_100.0)
+        };
+        let locked = hz(&render_deck(&a, true, 2.0, 2.0));
+        let vinyl = hz(&render_deck(&a, false, 2.0, 2.0));
+        assert!((locked - 440.0).abs() < 5.0, "key-locked pitch {locked} Hz");
+        assert!((vinyl - 880.0).abs() < 5.0, "vinyl pitch {vinyl} Hz");
     }
 
     /// Deck A alone, playing from 0 at shared time 0, with `extra` events.

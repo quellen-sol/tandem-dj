@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tandem_core::config::{FrameRate, LibrarySort, Paths, Settings};
+use tandem_core::config::{tempo_range_label, FrameRate, LibrarySort, Paths, Settings};
 use tandem_core::library::{self, LibTrack, Library, SortRow, SourceKind};
 use tandem_core::mapping::{ControllerCard, MidiOut};
 use tandem_core::meter::LevelMeters;
@@ -574,7 +574,7 @@ impl TandemApp {
         };
         let audio = output::start(&settings.audio, snap, clock, meters.clone(), false);
 
-        let mut midi = Midi::new(settings.tempo_range, settings.quantize_loops);
+        let mut midi = Midi::new(settings.tempo_ranges, settings.quantize_loops);
         if let Some(port) = settings.midi_device.clone() {
             if let Err(e) = midi.connect(&port, session.clone(), &paths.mappings_dir) {
                 log::warn!("MIDI: {e:#}");
@@ -742,6 +742,20 @@ impl TandemApp {
 
     pub(crate) fn toast(&mut self, msg: impl Into<String>) {
         self.ui.toast = Some((msg.into(), Instant::now()));
+    }
+
+    /// Give deck `deck`'s tempo fader the range `range` (this booth's own
+    /// setting), with the room as it is in `room`: the deck keeps its tempo.
+    pub(crate) fn set_tempo_range(&mut self, deck: usize, range: f64, room: &RoomState) {
+        let Some(r) = self.settings.tempo_ranges.get_mut(deck) else {
+            return;
+        };
+        *r = range;
+        self.midi
+            .engine
+            .lock()
+            .set_tempo_range(deck as u8, range, room);
+        self.mark_dirty();
     }
 
     /// A deck was just cued but no output plays the headphones: say where
@@ -1351,6 +1365,18 @@ impl TandemApp {
                     b.label(),
                     b.target.label()
                 )),
+                // SHIFT + PITCH BEND: the engine has the range already.
+                MidiOut::TempoRange { deck, range } => {
+                    if let Some(r) = self.settings.tempo_ranges.get_mut(deck as usize) {
+                        *r = range;
+                        self.mark_dirty();
+                    }
+                    self.toast(format!(
+                        "Deck {} tempo range {}",
+                        deck_letter(deck as usize),
+                        tempo_range_label(range)
+                    ));
+                }
                 _ => {}
             }
         }
@@ -1743,7 +1769,7 @@ impl TandemApp {
         let Some(preset) = tandem_core::mapping::builtin_preset("DDJ-FLX6") else {
             return;
         };
-        let mut engine = tandem_core::mapping::MidiEngine::new(preset, self.settings.tempo_range);
+        let mut engine = tandem_core::mapping::MidiEngine::new(preset, self.settings.tempo_ranges);
         let mut s = self.session.lock();
         let t = s.clock().stamp();
         let (room, local) = (s.latest(), s.local);

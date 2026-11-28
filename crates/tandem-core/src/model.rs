@@ -25,6 +25,10 @@ pub const ROLLS: [f64; 8] = [0.0625, 0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0];
 pub const MIN_LOOP: f64 = 0.01;
 /// Longest beat loop, in beats.
 const MAX_LOOP_BEATS: f64 = 512.0;
+/// The room's tempo limits, for every deck, synced or not: stopped (a ±100%
+/// tempo fader at its bottom) to double speed (at its top).
+pub const TEMPO_MIN: f64 = 0.0;
+pub const TEMPO_MAX: f64 = 2.0;
 /// Beat length (seconds) for beat loops on a track with no beatgrid (120 BPM).
 const NO_GRID_BEAT: f64 = 0.5;
 
@@ -418,7 +422,8 @@ impl DeckState {
     }
 
     /// The key the deck is sounding in right now (after key shift and, with
-    /// key lock off, tempo), rounded to the nearest semitone.
+    /// key lock off, tempo), rounded to the nearest semitone. None if it
+    /// isn't known, or with key lock off its tempo has stopped it.
     pub fn sounding_key(&self) -> Option<i8> {
         self.key_in(self.pitch_ratio())
     }
@@ -433,7 +438,7 @@ impl DeckState {
 
     /// The track's key, sounding `ratio` times higher.
     fn key_in(&self, ratio: f64) -> Option<i8> {
-        if self.key < 0 {
+        if self.key < 0 || ratio <= 0.0 || !ratio.is_finite() {
             return None;
         }
         let semis = (12.0 * ratio.log2()).round() as i32;
@@ -1605,19 +1610,20 @@ impl RoomState {
         let phase_y = self.decks[y].beat_phase(1.0, t);
         let on_beat = self.decks[y].playing || !self.decks[x].playing;
         let target = by * self.decks[y].tempo;
+        // (A master its tempo has stopped is 0 BPM: every choice is as far.)
         let k = [1.0, 0.5, 2.0]
             .into_iter()
             .min_by(|a, b| {
                 let ca = (target / (bx * a)).ln().abs();
                 let cb = (target / (bx * b)).ln().abs();
-                ca.partial_cmp(&cb).unwrap()
+                ca.total_cmp(&cb)
             })
             .unwrap_or(1.0);
         let beat_bpm = bx * k;
         let d = &mut self.decks[x];
         d.reanchor(t);
         if match_tempo {
-            d.tempo = (target / beat_bpm).clamp(0.5, 1.5);
+            d.tempo = (target / beat_bpm).clamp(TEMPO_MIN, TEMPO_MAX);
         }
         let mut diff = phase_y - d.beat_phase(k, t);
         if diff >= 0.5 {
@@ -1675,17 +1681,19 @@ impl RoomState {
             return;
         };
         let tempo = self.decks[x].tempo;
+        // (Either deck stopped by its tempo makes every choice as far: 0 / 0
+        // is NaN, so the comparison has to take one.)
         let k = [1.0, 0.5, 2.0]
             .into_iter()
             .min_by(|a, b| {
                 let ca = (bx * a * tempo / target).ln().abs();
                 let cb = (bx * b * tempo / target).ln().abs();
-                ca.partial_cmp(&cb).unwrap()
+                ca.total_cmp(&cb)
             })
             .unwrap_or(1.0);
         let d = &mut self.decks[x];
         d.reanchor(t);
-        d.tempo = (target / (bx * k)).clamp(0.5, 1.5);
+        d.tempo = (target / (bx * k)).clamp(TEMPO_MIN, TEMPO_MAX);
     }
 
     fn apply_deck(&mut self, deck: usize, ev: &Event) {
@@ -2016,10 +2024,13 @@ impl RoomState {
                     d.gen += 1;
                 }
             }
+            // (A tempo that isn't a number changes nothing.)
             Action::Tempo { tempo, .. } => {
-                d.reanchor(t);
-                d.tempo = tempo.clamp(0.5, 1.5);
-                d.tempo_set = true;
+                if tempo.is_finite() {
+                    d.reanchor(t);
+                    d.tempo = tempo.clamp(TEMPO_MIN, TEMPO_MAX);
+                    d.tempo_set = true;
+                }
             }
             Action::Bend { bend, .. } => {
                 d.reanchor(t);
@@ -3160,6 +3171,70 @@ mod tests {
             let t = self.t + 5_000_000;
             (bpm(&self.s, x, t) - bpm(&self.s, y, t)).abs() < 1e-9
                 && phase_gap(&self.s, x, y, t).abs() < 1e-6
+        }
+    }
+
+    /// A ±100% tempo fader reaches tempo 0 (stopped) and 2.0 (double
+    /// speed): those are the room's limits, synced or not, and nothing
+    /// divides by the tempo on the way.
+    #[test]
+    fn tempos_of_0_and_2_are_the_rooms_limits() {
+        let mut b = Booth::new([128.0, 128.0, 120.0, 0.0]);
+        b.play(0);
+        b.play(1);
+        b.play(2);
+        // Past the limits, and not a number.
+        b.tempo(0, 3.0);
+        assert_eq!(b.s.decks[0].tempo, TEMPO_MAX);
+        b.tempo(0, -1.0);
+        assert_eq!(b.s.decks[0].tempo, TEMPO_MIN);
+        b.tempo(0, f64::NAN);
+        assert_eq!(b.s.decks[0].tempo, TEMPO_MIN);
+
+        // Stopped by its tempo: still playing, and still the master, but it
+        // doesn't move or make a sound, and with key lock off has no key.
+        let (t, later) = (b.t, b.t + 5_000_000);
+        let mut st = b.s.decks[0];
+        assert!(st.playing && st.live_at(later));
+        assert_eq!(b.s.master, Some(0));
+        assert_eq!(st.position_at(t), st.position_at(later));
+        assert!(!st.sounding_at(later));
+        assert_eq!(st.effective_bpm_at(later), Some(0.0));
+        assert_eq!(st.next_tempo_change(t, 60_000_000), None);
+        st.key = 9;
+        assert_eq!(st.sounding_key(), Some(9));
+        st.key_lock = false;
+        assert_eq!(st.sounding_key(), None);
+        // At double speed it's an octave up: the same key.
+        st.tempo = TEMPO_MAX;
+        assert_eq!(st.sounding_key(), Some(9));
+
+        // Synced to a master that's stopped by its tempo: stopped too, and
+        // locked to it as it comes back (with both at 0, nothing to choose
+        // half or double time by).
+        b.sync(1, true);
+        assert_eq!(b.lit(), (Some(0), vec![0, 1]));
+        assert_eq!(b.s.decks[1].tempo, TEMPO_MIN);
+        b.tempo(0, TEMPO_MIN);
+        assert_eq!(b.s.decks[1].tempo, TEMPO_MIN);
+        b.tempo(1, TEMPO_MIN);
+        assert_eq!(b.s.decks[0].tempo, TEMPO_MIN);
+        b.tempo(0, 1.5);
+        assert_eq!(b.s.decks[1].tempo, 1.5);
+        assert!(b.locked(0, 1));
+        // Up to double speed, together.
+        b.tempo(1, TEMPO_MAX);
+        assert_eq!(b.s.decks[0].tempo, TEMPO_MAX);
+        assert!(b.locked(0, 1));
+        assert!((bpm(&b.s, 0, b.t) - 256.0).abs() < 1e-9);
+
+        // A deck stopped by its tempo, synced: it takes the master's BPM.
+        b.tempo(2, TEMPO_MIN);
+        b.sync(2, true);
+        assert!((b.s.decks[2].tempo - TEMPO_MAX * 128.0 / 120.0 / 2.0).abs() < 1e-9);
+        assert!((bpm(&b.s, 2, b.t) * 2.0 - 256.0).abs() < 1e-9, "half time");
+        for d in &b.s.decks {
+            assert!(d.tempo.is_finite() && d.position_at(b.t + 1_000_000).is_finite());
         }
     }
 
@@ -5469,7 +5544,7 @@ mod tests {
                     // A tempo held at the room's limit can't follow, and a
                     // deck that crossed a tempo change waits for its Relock.
                     let free = |d: usize| {
-                        (0.501..1.499).contains(&s.decks[d].tempo)
+                        (TEMPO_MIN + 0.001..TEMPO_MAX - 0.001).contains(&s.decks[d].tempo)
                             && s.decks[d].grid.is_some_and(|g| g.markers().len() == 1)
                     };
                     let k = bpm(d) / bpm(on[0]);
