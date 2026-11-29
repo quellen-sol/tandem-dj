@@ -1330,19 +1330,29 @@ impl TandemApp {
         let master = room.master == Some(deck);
         let fader =
             "Right-click (or SHIFT + SYNC): sync off, and the deck back on its tempo fader.";
+        let leads = room.leads(d);
         let tip = match room.sync_target(d) {
+            _ if st.synced && leads => format!(
+                "SYNC is on, and this deck is the master: the synced decks follow its tempo and beats, and it follows the next master when another deck takes over. Click: sync off, back to this track's own BPM. {fader}"
+            ),
             _ if st.synced && master => format!(
-                "SYNC is on, and this deck is the master: the other synced decks follow its tempo and beats. Click: sync off, back to this track's own BPM, and the synced decks carry on without it. {fader}"
+                "SYNC is on, and this deck is the master: it follows the next master when another deck takes over. Click: sync off, back to this track's own BPM. {fader}"
             ),
             Some(t) if st.synced => format!(
-                "Synced to deck {}, the master: this deck follows its tempo and beats. Click: sync off, back to this track's own BPM. {fader}",
+                "Synced to deck {}, the master: this deck follows its tempo and beats, and stays synced, a new track included, until you turn SYNC off. Click: sync off, back to this track's own BPM. {fader}",
                 deck_letter(t)
+            ),
+            None if st.synced => format!(
+                "SYNC is on: this deck follows the master as soon as there's one with a beat. Click: sync off, back to this track's own BPM. {fader}"
+            ),
+            _ if leads => format!(
+                "Deck {letter} is the master: the synced decks follow its tempo and beats. Click: SYNC on here too, so this deck follows the next master when another deck takes over. {fader}"
             ),
             _ if master => format!(
                 "Deck {letter} is the master, and no deck follows it yet: press SYNC on another deck to sync it to this one, or MASTER on another deck first. Right-click (or SHIFT + SYNC): the deck back on its tempo fader."
             ),
             Some(t) => format!(
-                "Match this deck's tempo and beats to deck {}, and keep them locked while SYNC is on. {fader}",
+                "Match this deck's tempo and beats to deck {}, and keep them locked until you turn SYNC off. {fader}",
                 deck_letter(t)
             ),
             None => fader.into(),
@@ -1350,7 +1360,7 @@ impl TandemApp {
         // The master that nobody follows has nothing to sync to, but its
         // right-click still works, so it's dimmed, not disabled.
         let text = RichText::new("SYNC").strong();
-        let idle = master && !st.synced;
+        let idle = master && !st.synced && !leads;
         let r = ui
             .add_enabled(
                 room.can_sync(d) || st.synced || master,

@@ -153,8 +153,10 @@ pub struct DeckState {
     pub spin: Option<f64>,
     /// Where the track's beats and bars are (None: no steady beat found).
     pub grid: Option<BeatGrid>,
-    /// In the sync group (SYNC on): tempo-locked to the master, or the
-    /// master itself while other decks follow it.
+    /// SYNC on: the deck follows the master's tempo and beats, whichever
+    /// deck that is (on the master itself: it follows the next one). Only a
+    /// DJ turns it off ([`Action::Sync`]): it stays on through the track
+    /// ending, a new master, a new track and an eject.
     pub synced: bool,
     /// Detected key: 0-11 major (C = 0), 12-23 minor; -1 unknown.
     pub key: i8,
@@ -960,8 +962,10 @@ pub enum Action {
     },
     /// SYNC on: match the sync master's tempo and beat phase (see
     /// [`RoomState::sync_target`]). Both decks are synced from then on, and
-    /// the synced decks' tempos stay locked together. SYNC off: the deck
-    /// goes back to its track's own BPM (tempo 1.0), where its playhead is.
+    /// the synced decks' tempos stay locked together. On the master that
+    /// synced decks follow, its SYNC comes on and nothing moves. SYNC off:
+    /// the deck goes back to its track's own BPM (tempo 1.0), where its
+    /// playhead is. Nothing but this turns a deck's SYNC off.
     Sync {
         deck: u8,
         on: bool,
@@ -1214,12 +1218,29 @@ impl Event {
 impl RoomState {
     pub fn apply(&mut self, ev: &Event) {
         // The master may have run out since the last event.
-        self.settle_master(ev.time, None);
+        self.settle_master(ev.time);
+        let loads = match ev.action {
+            Action::Load { deck, .. } => {
+                Some(deck as usize).filter(|&d| d < DECKS && !self.audible_in_master(d, ev.time))
+            }
+            _ => None,
+        };
         self.apply_event(ev);
         for d in &mut self.decks {
             d.settle_loop();
         }
-        self.settle_master(ev.time, ev.action.deck());
+        self.settle_master(ev.time);
+        if let Some(d) = loads {
+            // A synced deck keeps SYNC through a new track and takes the
+            // master's tempo, in the half or double time nearest the track's
+            // own BPM, as SYNC pressed now would (it starts on the beat when
+            // it plays). Only now: if it was the master, there's a new one.
+            // Until the track has a beatgrid, it plays at its own BPM.
+            if self.decks[d].synced && self.master_deck() != Some(d) {
+                self.decks[d].tempo = 1.0;
+            }
+            self.relock(d, ev.time);
+        }
         self.settle_keys();
     }
 
@@ -1257,6 +1278,17 @@ impl RoomState {
     /// MASTER can make deck `x` the sync master: it has a beatgrid.
     pub fn can_lead(&self, x: usize) -> bool {
         has_beat(&self.decks[x])
+    }
+
+    /// Deck `x` is the master, and some other deck follows it (SYNC on).
+    pub fn leads(&self, x: usize) -> bool {
+        self.master_deck() == Some(x) && (0..DECKS).any(|d| d != x && self.decks[d].synced)
+    }
+
+    /// Deck `x`'s tempo moves with the synced decks': it's synced, or it's
+    /// the master they follow, its own SYNC on or not.
+    pub fn in_sync_group(&self, x: usize) -> bool {
+        self.decks[x].synced || self.leads(x)
     }
 
     /// The deck that key sync (MATCH KEY) on deck `x` matches: the sync
@@ -1336,65 +1368,50 @@ impl RoomState {
             .min_by_key(|&d| self.decks[d].started)
     }
 
-    /// Keep the sync group and its master sensible, before every event (the
-    /// master may have run out since the last one) and after it. `acted`:
-    /// the deck the event was on.
+    /// Keep the master sensible, before every event (the master may have
+    /// run out since the last one) and after it.
     ///
     /// - With no master, the deck that's playing becomes it. A CUE or hot
     ///   cue preview isn't playing: it neither takes nor keeps the master.
     /// - A master that stops, runs out or loses its track or beatgrid hands
     ///   over to a synced deck that's playing, otherwise to any that is (the
-    ///   one playing longest), so the deck you're hearing leads. It leaves
-    ///   the group then, so a stopped deck can be prepared without dragging
-    ///   the others. With nothing else playing it stays, until another deck
-    ///   starts. A deck that was made the master while it stood still stays
-    ///   until it has played (see [`RoomState::master_picked`]).
-    /// - The master is always one of the synced decks, if there are any: when
-    ///   a deck that isn't takes over (none of the synced ones was playing),
-    ///   the group ends, and its decks keep their tempos.
-    /// - One deck on its own isn't synced with anybody: its SYNC goes out,
-    ///   and it keeps its tempo.
-    fn settle_master(&mut self, t: i64, acted: Option<usize>) {
+    ///   one playing longest), so the deck you're hearing leads. With nothing
+    ///   else playing it stays, until another deck starts. A deck that was
+    ///   made the master while it stood still stays until it has played (see
+    ///   [`RoomState::master_picked`]).
+    /// - Nothing here turns SYNC off: every synced deck follows whichever
+    ///   deck is the master, the old master too if its SYNC is on, until a
+    ///   DJ turns it off. A new master that isn't synced (none of the synced
+    ///   decks was playing) gives them its tempo.
+    fn settle_master(&mut self, t: i64) {
         for d in &mut self.decks {
-            d.synced &= has_beat(d);
             d.tempo_set |= d.synced;
         }
         let current = self.master_deck();
         if current.is_some_and(|m| self.decks[m].live_at(t)) {
             self.master_picked = false;
         } else if current.is_none() || !self.master_picked {
-            self.hand_over(current, t, acted);
-        }
-        if self.decks.iter().filter(|d| d.synced).count() == 1 {
-            self.end_sync_group();
+            self.hand_over(current, t);
         }
     }
 
     /// Pass the master on from deck `from`, which isn't playing (None: it
     /// lost its track, or there was no master). See `settle_master`.
-    fn hand_over(&mut self, from: Option<usize>, t: i64, acted: Option<usize>) {
+    fn hand_over(&mut self, from: Option<usize>, t: i64) {
         let next = self
             .longest_playing(t, true, None)
             .or_else(|| self.longest_playing(t, false, None));
-        match (next, from) {
-            (Some(n), _) if !self.decks[n].synced => self.end_sync_group(),
-            // A synced deck that has just started: the master was waiting
-            // for somebody to play, and follows it now.
-            (Some(n), _) if acted == Some(n) => {}
-            (Some(_), Some(m)) => self.decks[m].synced = false,
-            _ => {}
+        if next.is_none() && from.is_some() {
+            return;
         }
-        if next.is_some() || from.is_none() {
-            let synced = || (0..DECKS).find(|&d| self.decks[d].synced);
-            self.master = next.or_else(synced).map(|d| d as u8);
-            self.master_picked = false;
-        }
-    }
-
-    /// Every SYNC out; the decks keep their tempos.
-    fn end_sync_group(&mut self) {
-        for d in &mut self.decks {
-            d.synced = false;
+        let synced = || (0..DECKS).find(|&d| self.decks[d].synced && has_beat(&self.decks[d]));
+        let master = next.or_else(synced);
+        self.master = master.map(|d| d as u8);
+        self.master_picked = false;
+        if let Some(m) = master.filter(|&m| !self.decks[m].synced) {
+            // None of the synced decks is playing, or it would lead: they
+            // take the new master's tempo, where nobody hears it.
+            self.relock(m, t);
         }
     }
 
@@ -1402,7 +1419,7 @@ impl RoomState {
     /// out): any event hands it over (see `settle_master`).
     pub fn master_due(&self, t: i64) -> bool {
         let mut s = *self;
-        s.settle_master(t, None);
+        s.settle_master(t);
         s.master != self.master
     }
 
@@ -1473,8 +1490,8 @@ impl RoomState {
         if matches!(ev.action, Action::Load { .. } | Action::Eject { .. })
             && self.master == Some(deck as u8)
         {
-            // A new track on the master: the synced decks no longer follow
-            // it (a synced deck takes over, see `settle_master`).
+            // A new track on the master: it gives up the master (a deck
+            // that's playing takes over, see `settle_master`).
             self.master = None;
         }
         let was_playing = self.decks[deck].playing;
@@ -1545,8 +1562,14 @@ impl RoomState {
         }
     }
 
-    /// SYNC on deck `x`: match the master, and be synced with it.
+    /// SYNC on deck `x`: match the master, and be synced with it. On the
+    /// master that synced decks follow, it's synced too from now on (it
+    /// follows the next master), and nothing moves.
     fn sync_on(&mut self, x: usize, t: i64) {
+        if self.leads(x) {
+            self.decks[x].synced = true;
+            return;
+        }
         let Some(y) = self.sync_target(x) else { return };
         if !self.sync_deck(x, y, t, true) {
             return;
@@ -1560,10 +1583,11 @@ impl RoomState {
     }
 
     /// SYNC off on synced deck `x`: back to its track's own BPM, where its
-    /// playhead is. If it was the master, another synced deck leads the rest
-    /// from now on, one that's playing first. But if `x` is the only one of
-    /// them playing, it's the one the room hears: it stays the master, and
-    /// the others, which were waiting for it, aren't synced any more.
+    /// playhead is. Only `x`: the other synced decks stay synced. If it was
+    /// the master, another synced deck leads them from now on, one that's
+    /// playing first. But if `x` is the only one playing, it's the one the
+    /// room hears: it stays the master, and the synced decks, which were
+    /// waiting for it, take its new tempo.
     fn sync_off(&mut self, x: usize, t: i64) {
         let d = &mut self.decks[x];
         d.synced = false;
@@ -1572,8 +1596,9 @@ impl RoomState {
         if self.master != Some(x as u8) {
             return;
         }
+        let synced = |d: &DeckState| d.synced && has_beat(d);
         let next = match self.longest_playing(t, true, None) {
-            None if !self.decks[x].live_at(t) => (0..DECKS).find(|&d| self.decks[d].synced),
+            None if !self.decks[x].live_at(t) => (0..DECKS).find(|&d| synced(&self.decks[d])),
             playing => playing,
         };
         match next {
@@ -1581,7 +1606,7 @@ impl RoomState {
                 self.master = Some(n as u8);
                 self.master_picked = false;
             }
-            None => self.end_sync_group(),
+            None => self.relock(x, t),
         }
     }
 
@@ -1599,7 +1624,7 @@ impl RoomState {
             return;
         }
         for d in 0..DECKS {
-            if self.decks[d].synced && self.sync_deck(d, x, t, true) {
+            if d != x && self.decks[d].synced && self.sync_deck(d, x, t, true) {
                 self.decks[x].synced = true;
             }
         }
@@ -1728,14 +1753,14 @@ impl RoomState {
         true
     }
 
-    /// A tempo change on a synced deck (the master too, while others follow
-    /// it) carries every other synced deck.
+    /// A tempo change on a synced deck, or the master while others follow
+    /// it, carries the rest of them (see [`RoomState::in_sync_group`]).
     fn follow_tempo(&mut self, moved: usize, t: i64) {
-        if !self.decks[moved].synced {
+        if !self.in_sync_group(moved) {
             return;
         }
         for d in 0..DECKS {
-            if d != moved && self.decks[d].synced {
+            if d != moved && self.in_sync_group(d) {
                 self.lock_tempo(d, moved, t);
             }
         }
@@ -1799,7 +1824,8 @@ impl RoomState {
                 d.key_synced = false;
                 d.track = Some(track);
                 d.grid = grid.as_deref().copied();
-                d.synced = false;
+                // SYNC stays as it is: the deck takes the master's tempo
+                // (see `apply`).
                 d.duration = duration.max(0.0);
                 d.playing = false;
                 d.cue_preview = false;
@@ -1818,11 +1844,13 @@ impl RoomState {
             }
             Action::Eject { .. } => {
                 // A new, empty deck, but for what a load leaves alone too:
-                // the mixer channel, where the tempo fader is and key lock.
+                // the mixer channel, where the tempo fader is, SYNC and key
+                // lock.
                 *d = DeckState {
                     anchor_time: t,
                     tempo: d.tempo,
                     tempo_set: d.tempo_set,
+                    synced: d.synced,
                     key_lock: d.key_lock,
                     volume: d.volume,
                     eq: d.eq,
@@ -3181,15 +3209,17 @@ mod tests {
         go(&mut s, 13_000_000, Action::Sync { deck: 3, on: true });
         assert!((bpm(&s, 3, 14_000_000) - 126.0).abs() < 1e-9);
         assert!(phase_gap(&s, 3, 0, 14_000_000).abs() < 1e-6);
-        // Everyone off, one at a time: the last one leaves the master with
-        // nobody to be synced with. It keeps its tempo.
-        for (deck, left) in [(1, vec![0, 2, 3]), (2, vec![0, 3]), (3, vec![])] {
+        // Everyone off, one at a time: only that deck's SYNC goes out, the
+        // master's too, which stays lit until it's turned off itself.
+        for (deck, left) in [(1, vec![0, 2, 3]), (2, vec![0, 3]), (3, vec![0])] {
             go(&mut s, 15_000_000, Action::Sync { deck, on: false });
             assert_eq!(synced(&s), left);
         }
         assert_eq!(s.master, Some(0));
         assert!((bpm(&s, 0, 15_000_000) - 126.0).abs() < 1e-9);
         assert!((1..4).all(|d| s.decks[d].tempo == 1.0));
+        go(&mut s, 16_000_000, Action::Sync { deck: 0, on: false });
+        assert_eq!((s.master, synced(&s)), (Some(0), vec![]));
     }
 
     #[test]
@@ -3206,16 +3236,18 @@ mod tests {
         go(&mut s, 0, Action::Play { deck: 1 });
         go(&mut s, 0, Action::Sync { deck: 1, on: true });
         assert_eq!((s.master, synced(&s)), (Some(0), vec![0, 1]));
-        // CUE stops the master: B is what's playing, so B leads. Nobody is
-        // left to be synced with.
+        // CUE stops the master: B is what's playing, so B leads. A stays
+        // synced, and follows B from now on.
         go(&mut s, 1_000_000, Action::CueDown { deck: 0 });
-        assert_eq!((s.master, synced(&s)), (Some(1), vec![]));
+        assert_eq!((s.master, synced(&s)), (Some(1), vec![0, 1]));
         // Holding CUE on A is only a preview: it doesn't take the master back.
         go(&mut s, 1_100_000, Action::CueDown { deck: 0 });
         assert!(s.decks[0].cue_preview);
         go(&mut s, 1_200_000, Action::CueUp { deck: 0 });
         assert_eq!(s.master, Some(1));
-        // A can now be prepared without dragging B.
+        // With SYNC off, A can be prepared without dragging B.
+        go(&mut s, 1_500_000, Action::Sync { deck: 0, on: false });
+        assert_eq!((s.master, synced(&s)), (Some(1), vec![1]));
         go(
             &mut s,
             2_000_000,
@@ -3225,7 +3257,7 @@ mod tests {
             },
         );
         assert!((bpm(&s, 1, 2_000_000) - 128.0).abs() < 1e-9);
-        // And synced to B.
+        // And synced to B again.
         go(&mut s, 3_000_000, Action::Sync { deck: 0, on: true });
         assert_eq!(s.sync_target(0), Some(1));
         assert!((bpm(&s, 0, 3_000_000) - 128.0).abs() < 1e-9);
@@ -3242,9 +3274,13 @@ mod tests {
         assert_eq!(s.decks[1].track, Some(tid(3)));
         assert_eq!(
             (s.master, synced(&s)),
-            (Some(0), vec![]),
-            "A was synced and playing"
+            (Some(0), vec![0, 1]),
+            "A was synced and playing; B stays synced"
         );
+        // B's new track (90 BPM) takes A's tempo, in half time: 64 BPM.
+        assert!((bpm(&s, 1, 7_000_000) * 2.0 - 128.0).abs() < 1e-9);
+        // With SYNC off, B no longer drags A.
+        go(&mut s, 7_500_000, Action::Sync { deck: 1, on: false });
         go(
             &mut s,
             8_000_000,
@@ -3262,13 +3298,21 @@ mod tests {
         assert_eq!(s.master, Some(0));
         go(&mut s, 10_000_000, Action::Play { deck: 1 });
         assert_eq!(s.master, Some(1));
-        // The master ejected, with nothing playing: no master, and the next
-        // deck to start becomes it.
+        // B isn't synced, A is: A takes B's tempo, where nobody hears it.
+        assert_eq!(synced(&s), [0]);
+        assert!((bpm(&s, 0, 10_000_000) - 90.0 * 1.2).abs() < 1e-9);
+        // The master ejected, with nothing playing: the synced deck leads.
         go(&mut s, 11_000_000, Action::Pause { deck: 1 });
         go(&mut s, 11_000_000, Action::Eject { deck: 1 });
-        assert_eq!(s.master, None);
-        go(&mut s, 12_000_000, Action::Play { deck: 0 });
         assert_eq!(s.master, Some(0));
+        // With nothing synced, an ejected master leaves no master, and the
+        // next deck to start becomes it.
+        go(&mut s, 11_500_000, grid_load(1, 4, 120.0, 0.0));
+        go(&mut s, 11_500_000, Action::Sync { deck: 0, on: false });
+        go(&mut s, 11_500_000, Action::Eject { deck: 0 });
+        assert_eq!(s.master, None);
+        go(&mut s, 12_000_000, Action::Play { deck: 1 });
+        assert_eq!(s.master, Some(1));
     }
 
     /// A room to try things in: the decks that have a BPM are loaded with a
@@ -3296,14 +3340,20 @@ mod tests {
         fn go(&mut self, secs: f64, action: Action) {
             self.t += (secs * 1e6) as i64;
             self.seq += 1;
-            self.s.apply(&ev(self.t, 1, self.seq, action));
-            let on: Vec<usize> = synced(&self.s);
-            assert_ne!(on.len(), 1, "synced with nobody");
-            if let Some(m) = self.s.master {
-                assert!(has_beat(&self.s.decks[m as usize]));
-                assert!(on.is_empty() || on.contains(&(m as usize)));
-            } else {
-                assert!(on.is_empty());
+            let before = self.s;
+            self.s.apply(&ev(self.t, 1, self.seq, action.clone()));
+            // Only a DJ turns a deck's SYNC off.
+            for d in 0..DECKS {
+                let off = action
+                    == Action::Sync {
+                        deck: d as u8,
+                        on: false,
+                    };
+                assert!(off || !before.decks[d].synced || self.s.decks[d].synced);
+            }
+            match self.s.master {
+                Some(m) => assert!(has_beat(&self.s.decks[m as usize])),
+                None => assert!(synced(&self.s).iter().all(|&d| !has_beat(&self.s.decks[d]))),
             }
         }
 
@@ -3549,11 +3599,11 @@ mod tests {
         b.tempo(1, 1.0);
         assert_eq!(b.s.decks[0].tempo, 1.0);
         assert!(b.locked(2, 1));
-        // Off on one of the last two: the other has nobody to be synced
-        // with, leads, and keeps its tempo.
+        // Off on one of the last two: the other stays synced, leads, and
+        // keeps its tempo.
         b.tempo(1, 1.01);
         b.sync(1, false);
-        assert_eq!(b.lit(), (Some(2), vec![]));
+        assert_eq!(b.lit(), (Some(2), vec![2]));
         assert_eq!(b.s.decks[1].tempo, 1.0);
         assert!((bpm(&b.s, 2, b.t) - 124.0 * 1.01).abs() < 1e-9);
         assert!(b.s.decks.iter().all(|d| d.playing == d.track.is_some()));
@@ -3562,16 +3612,28 @@ mod tests {
     #[test]
     fn sync_off_on_the_only_deck_playing_leaves_it_the_master() {
         // B and C are synced to A, stopped and waiting. SYNC off on A: it's
-        // what the room hears, so it still leads, and nothing is synced.
+        // what the room hears, so it still leads, B and C stay synced, and
+        // they take A's own BPM.
         let mut b = Booth::new([128.0, 124.0, 126.0, 0.0]);
         b.play(0);
         b.sync(1, true);
         b.sync(2, true);
+        b.tempo(0, 1.02);
         b.sync(0, false);
-        assert_eq!(b.lit(), (Some(0), vec![]));
-        // So SYNC on B follows A again.
-        b.sync(1, true);
-        assert_eq!(b.lit(), (Some(0), vec![0, 1]));
+        assert_eq!(b.lit(), (Some(0), vec![1, 2]));
+        for d in 0..3 {
+            assert!((bpm(&b.s, d, b.t) - 128.0).abs() < 1e-9, "deck {d}");
+        }
+        // A's tempo still carries them, and theirs A.
+        b.tempo(0, 1.01);
+        assert!((bpm(&b.s, 2, b.t) - 128.0 * 1.01).abs() < 1e-9);
+        b.tempo(1, 1.0);
+        assert!((bpm(&b.s, 0, b.t) - 124.0).abs() < 1e-9);
+        // SYNC on A: synced again, and nothing moves.
+        let tempo = b.s.decks[0].tempo;
+        b.sync(0, true);
+        assert_eq!(b.lit(), (Some(0), vec![0, 1, 2]));
+        assert_eq!(b.s.decks[0].tempo, tempo);
         // All stopped: the master passes to a deck that's still synced.
         let mut b = Booth::new([128.0, 124.0, 126.0, 0.0]);
         b.sync(1, true);
@@ -3689,15 +3751,19 @@ mod tests {
         }
         b.sync(3, true);
         b.pause(0);
-        // The master that stopped left the group, and D is on its own.
-        assert_eq!(b.lit(), (Some(3), vec![]));
+        // The master that stopped stays synced, and follows D.
+        assert_eq!(b.lit(), (Some(3), vec![0, 3]));
         assert!((bpm(&b.s, 3, b.t) - 128.0).abs() < 1e-9, "keeps its tempo");
-        // Nothing synced: the one that's been playing longest. A pause and
-        // PLAY starts B's time again.
+        // None of the synced decks playing: the one that's been playing
+        // longest, and they take its tempo. A pause and PLAY starts B's time
+        // again.
         b.pause(1);
         b.play(1);
         b.pause(3);
-        assert_eq!(b.s.master, Some(2));
+        assert_eq!(b.lit(), (Some(2), vec![0, 3]));
+        for d in [0, 3] {
+            assert!((bpm(&b.s, d, b.t) - 126.0).abs() < 1e-9, "deck {d}");
+        }
         b.pause(2);
         assert_eq!(b.s.master, Some(1));
         // Nothing else plays: it stays, and SYNC on another deck follows it.
@@ -3719,7 +3785,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_master_can_be_prepared_without_dragging_the_others() {
+    fn a_stopped_master_stays_synced_and_follows_the_next_one() {
         let mut b = Booth::new([128.0, 124.0, 126.0, 140.0]);
         for d in 0..3 {
             b.play(d);
@@ -3727,31 +3793,54 @@ mod tests {
         b.sync(1, true);
         b.sync(2, true);
         b.pause(0);
-        assert_eq!(b.lit(), (Some(1), vec![1, 2]));
+        assert_eq!(b.lit(), (Some(1), vec![0, 1, 2]));
+        // Still synced, its tempo carries the others, as on any synced deck.
         b.tempo(0, 1.07);
-        assert!((bpm(&b.s, 1, b.t) - 128.0).abs() < 1e-9 && b.locked(2, 1));
-        // A new track on it, synced: it joins again.
+        assert!((bpm(&b.s, 1, b.t) - 128.0 * 1.07).abs() < 1e-9 && b.locked(2, 1));
+        // A new track on it: still synced, at the master's tempo, and on its
+        // beat when it starts.
         b.go(1.0, grid_load(0, 9, 120.0, 0.3));
-        assert_eq!(b.lit(), (Some(1), vec![1, 2]));
+        assert_eq!(b.lit(), (Some(1), vec![0, 1, 2]));
+        assert!((bpm(&b.s, 0, b.t) - 128.0 * 1.07).abs() < 1e-9);
         b.go(1.0, Action::Seek { deck: 0, pos: 20.0 });
-        b.sync(0, true);
         b.play(0);
         assert_eq!(b.lit(), (Some(1), vec![0, 1, 2]));
         assert!(b.locked(0, 1));
-        // A new track on the master: pull its fader down, load it.
+        // With SYNC off, it can be prepared without dragging the others.
+        b.pause(0);
+        b.sync(0, false);
+        b.tempo(0, 1.03);
+        assert!((bpm(&b.s, 1, b.t) - 128.0 * 1.07).abs() < 1e-9);
+        b.sync(0, true);
+        b.play(0);
+        assert!(b.locked(0, 1));
+        // A new track on the master: pull its fader down, load it. C has
+        // played longest; B stays synced and takes C's tempo, in double
+        // time (90 BPM against 137).
         b.go(1.0, Action::Volume { deck: 1, v: 0.0 });
         b.go(1.0, grid_load(1, 10, 90.0, 0.0));
-        assert_eq!(b.lit(), (Some(2), vec![0, 2]), "C has played longest");
+        assert_eq!(b.lit(), (Some(2), vec![0, 1, 2]));
         assert!(b.locked(0, 2));
+        assert!((bpm(&b.s, 1, b.t) * 2.0 - bpm(&b.s, 2, b.t)).abs() < 1e-9);
         // None of the synced decks plays, and D, which isn't synced, starts:
-        // it leads, and the others aren't synced any more.
+        // it leads, and they stay synced and take its tempo.
         b.pause(0);
         b.pause(2);
-        assert_eq!(b.lit(), (Some(2), vec![0, 2]), "nothing plays");
-        let (a, c) = (b.s.decks[0].tempo, b.s.decks[2].tempo);
+        assert_eq!(b.lit(), (Some(2), vec![0, 1, 2]), "nothing plays");
         b.play(3);
-        assert_eq!(b.lit(), (Some(3), vec![]));
-        assert_eq!((b.s.decks[0].tempo, b.s.decks[2].tempo), (a, c));
+        assert_eq!(b.lit(), (Some(3), vec![0, 1, 2]));
+        for d in [0, 2] {
+            assert!((bpm(&b.s, d, b.t) - 140.0).abs() < 1e-9, "deck {d}");
+        }
+        assert!((bpm(&b.s, 1, b.t) * 2.0 - 140.0).abs() < 1e-9);
+        // D's tempo carries them, and theirs D, though its SYNC is off.
+        b.tempo(3, 1.05);
+        assert!((bpm(&b.s, 2, b.t) - 147.0).abs() < 1e-9);
+        b.tempo(2, 1.0);
+        assert!((bpm(&b.s, 3, b.t) - 126.0).abs() < 1e-9);
+        // C starts on D's beat.
+        b.play(2);
+        assert!(b.locked(2, 3));
     }
 
     #[test]
@@ -3806,7 +3895,7 @@ mod tests {
         // where it stands).
         b.go(11.0, Action::Sync { deck: 2, on: true });
         assert!(b.s.decks[0].playing);
-        assert_eq!(b.lit(), (Some(1), vec![1, 2]));
+        assert_eq!(b.lit(), (Some(1), vec![0, 1, 2]), "A stays synced");
         assert!(b.locked(2, 1));
         assert!(!b.s.master_due(b.t + 1_000_000));
         // So does the Relock the host sends for it, and nobody touched A.
@@ -4573,11 +4662,13 @@ mod tests {
         assert_eq!(b.track, Some(tid(3)));
         assert!(!b.playing, "starts paused");
         assert_eq!((b.position_at(9_000_000), b.cue_point), (12.5, 12.5));
-        assert!(!b.synced && !b.looping && b.loop_span().is_none() && b.roll.is_none());
+        assert!(!b.looping && b.loop_span().is_none() && b.roll.is_none());
         assert!(!b.cue_preview && !b.scratching && b.spin.is_none());
         assert_eq!(b.bend, 0.0);
+        // Still synced, at A's tempo.
         assert_eq!(s.master, Some(0));
-        assert!(!s.decks[0].synced, "nobody left to be synced with");
+        assert!(b.synced && s.decks[0].synced);
+        assert!((b.tempo - 120.0 / 126.0).abs() < 1e-12);
         // A plays on untouched.
         assert!(s.decks[0].playing);
         assert!(close(at(&s, 0, 9_000_000), 9.0));
@@ -4714,6 +4805,7 @@ mod tests {
             anchor_time: 2_000_000,
             tempo,
             tempo_set: true,
+            synced: true,
             key_lock: false,
             volume: 0.05,
             eq: b.eq,
@@ -4762,10 +4854,12 @@ mod tests {
             go(&mut s, 3_000_000, a.clone());
             assert_eq!(s.decks[1], empty, "{a:?}");
         }
-        // Loading onto it again is as onto a new deck.
+        // Loading onto it again is as onto a new deck, still synced: it
+        // takes the master's tempo (A's 120 BPM).
         go(&mut s, 4_000_000, grid_load(1, 3, 100.0, 0.0));
         assert_eq!(s.decks[1].track, Some(tid(3)));
-        assert_eq!((s.decks[1].volume, s.decks[1].tempo), (0.05, tempo));
+        assert_eq!((s.decks[1].volume, s.decks[1].tempo), (0.05, 1.2));
+        assert!(s.decks[1].synced);
         go(&mut s, 4_000_000, Action::Play { deck: 1 });
         assert!(s.decks[1].playing);
     }
@@ -5663,9 +5757,9 @@ mod tests {
 
     /// Whatever two DJs do, in whatever order it arrives, every booth has
     /// the same master and the same decks synced, and the rules hold all the
-    /// way: the synced decks play one BPM (or half or double), the master is
-    /// one of them, nobody is synced alone, and a deck whose SYNC was turned
-    /// off is at its own BPM.
+    /// way: the synced decks and the master they follow play one BPM (or
+    /// half or double), nothing but a DJ's SYNC off turns SYNC off, and a
+    /// deck whose SYNC was turned off is at its own BPM.
     #[test]
     fn sync_converges_and_keeps_its_rules_whatever_the_djs_do() {
         for seed in 0..60 {
@@ -5692,8 +5786,23 @@ mod tests {
                 let before = s;
                 s.apply(e);
                 let what = || format!("seed {seed}, {e:?}\n{:?}", (s.master, synced(&s)));
-                let on = synced(&s);
-                assert_ne!(on.len(), 1, "{}", what());
+                for d in 0..DECKS {
+                    let off = e.action
+                        == Action::Sync {
+                            deck: d as u8,
+                            on: false,
+                        };
+                    assert!(
+                        off || !before.decks[d].synced || s.decks[d].synced,
+                        "{}",
+                        what()
+                    );
+                }
+                // The decks locked together: the synced ones with a beat, and
+                // the master they follow.
+                let on: Vec<usize> = (0..DECKS)
+                    .filter(|&d| has_beat(&s.decks[d]) && s.in_sync_group(d))
+                    .collect();
                 match s.master_deck() {
                     Some(m) => {
                         assert!(on.is_empty() || on.contains(&m), "{}", what());
@@ -5706,6 +5815,7 @@ mod tests {
                         let live =
                             (0..DECKS).any(|d| has_beat(&s.decks[d]) && s.decks[d].live_at(e.time));
                         assert!(on.is_empty() && !live, "{}", what());
+                        assert!(s.master.is_none(), "{}", what());
                     }
                 }
                 let bpm = |d: usize| s.decks[d].effective_bpm_at(e.time).unwrap();
@@ -5727,9 +5837,7 @@ mod tests {
                 if let Action::Sync { deck, on: false } = e.action {
                     let d = deck as usize;
                     assert!(!s.decks[d].synced);
-                    if before.decks[d].synced && before.master_due(e.time) {
-                        // It may have left the group just before.
-                    } else if before.decks[d].synced {
+                    if before.decks[d].synced {
                         assert_eq!(s.decks[d].tempo, 1.0, "{}", what());
                         assert_eq!(
                             s.decks[d].position_at(e.time),
@@ -5739,11 +5847,14 @@ mod tests {
                         assert_eq!(s.decks[d].tempo, before.decks[d].tempo);
                     }
                 }
-                // Only the master's own deck is never moved by MASTER.
+                // Only the master's own deck is never moved by MASTER (a
+                // handover due before it may have relocked it).
                 if let Action::Master { deck } = e.action {
                     let d = deck as usize;
-                    assert_eq!(s.decks[d].tempo, before.decks[d].tempo, "{}", what());
-                    assert_eq!(s.decks[d].gen, before.decks[d].gen, "{}", what());
+                    let mut settled = before;
+                    settled.settle_master(e.time);
+                    assert_eq!(s.decks[d].tempo, settled.decks[d].tempo, "{}", what());
+                    assert_eq!(s.decks[d].gen, settled.decks[d].gen, "{}", what());
                 }
             }
 

@@ -738,6 +738,33 @@ On the SC Live 4:
 
 In a room: does a sweep FX chosen in one booth light the same button and sound the same in the other, and in the broadcast?
 
+### v0.17.1
+
+- **SYNC stays on until you turn it off on that deck.** It used to go out by itself when the master's track ended (the master handed over and left the synced decks, and with two decks the one left on its own lost its SYNC too), when a deck got a new track or was ejected, and on the other decks when SYNC was turned off on one of them. Now only pressing SYNC (or SHIFT + SYNC, or right-clicking it) on a deck turns that deck's SYNC off.
+  - **When a synced master's track ends,** the deck that takes over leads and the old master follows it. Load the next track on it and press play: it comes in at the master's tempo, on the beat, with nothing to press.
+  - **A new track on a synced deck** comes up at the master's tempo, in the half or double time nearest its own BPM, as if you'd pressed SYNC (at its own BPM until it has a beatgrid), still paused at its cue. It goes on the beat when it plays.
+  - **A synced deck's tempo fader still moves the whole group,** a stopped one too. Turn SYNC off to prepare a deck at its own tempo.
+  - **If a deck nobody synced takes over** (none of the synced decks was playing), the synced decks follow it, though its SYNC stays off, and its tempo fader moves them. Press SYNC on it to have it follow the next master too.
+  - **SYNC off on the master while it's the only deck playing** keeps it the master, and the synced decks take its tempo, instead of all going out.
+  - Ejecting a deck leaves its SYNC lit, on screen and on the controller.
+- Fixed: MASTER pressed on an unsynced deck while others were synced could nudge that deck's tempo by a hair (it was matched to itself).
+- Protocol version 20: v0.17.1 can't share a room with v0.17.0 or earlier, so everyone in the room, broadcasters included, needs v0.17.1.
+
+Not yet tried on a controller or in a room.
+
+#### Test plan for SYNC staying on
+
+On the DDJ-FLX6, on your own:
+
+1. Play A, press SYNC on B, start B. Let A's track run out: does MASTER move to B, and do both SYNC lights stay lit?
+2. Load a new track on A: does its tempo show B's BPM (or half or double), with A still paused at its cue? Press play: is it on B's beat?
+3. Press SYNC on A (off): does only A's light go out, and B's stay lit? Move B's fader: does A stay put?
+4. SHIFT + LOAD to eject B: does its SYNC stay lit? Load a track on B: does it come up at A's tempo?
+5. Stop both. Play C, which isn't synced: does MASTER go to C, and do A's and B's SYNC stay lit? Move C's fader: do A and B follow? Press SYNC on C: does it light?
+6. A and B synced and stopped, A the master. Play A only, press SYNC on A (off): does A stay the master at 0%, with B's SYNC still lit? Start B: on A's beat?
+
+In a room with two DJs: does every SYNC and MASTER light match in both booths after steps 1, 3 and 5?
+
 ## Next candidates
 
 Rough priority order:

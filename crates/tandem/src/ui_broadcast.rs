@@ -210,7 +210,7 @@ fn deck_card(ui: &mut egui::Ui, d: usize, b: &BroadcastView) {
             chip(ui, &text, LOOP.gamma_multiply(0.7), 13.0 * s);
         }
         // Who leads matters to a viewer only while others follow.
-        if st.synced && b.room.master == Some(d as u8) {
+        if b.room.leads(d) {
             chip(ui, "MASTER", SYNC_BLUE, 13.0 * s);
         } else if st.synced {
             chip(ui, "SYNC", SYNC_BLUE, 13.0 * s);

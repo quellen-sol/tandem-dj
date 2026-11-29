@@ -3644,7 +3644,7 @@ impl Session {
             let d = &room.decks[c];
             let watched = (d.track, d.gen, d.bpm_at(now));
             let prev = std::mem::replace(&mut self.grid_watch[c], watched);
-            if quiet || !d.synced || !d.playing {
+            if quiet || !room.in_sync_group(c) || !d.playing {
                 continue;
             }
             let deck = c as u8;

@@ -5159,10 +5159,11 @@ mod tests {
         assert!((room.decks[0].tempo - (a_before - 0.01)).abs() < 0.0002);
 
         // SYNC off (plain SYNC press): back to the track's own BPM, whatever
-        // the fader says, and B keeps the tempo it was carried to.
+        // the fader says, and B keeps the tempo it was carried to, and its
+        // SYNC.
         let b_before = room.decks[1].tempo;
         drive(&mut e, &mut room, &[[0x90, 0x58, 127]]);
-        assert!(!room.decks[0].synced && !room.decks[1].synced);
+        assert!(!room.decks[0].synced && room.decks[1].synced);
         let kept = room.decks[0].tempo;
         assert_eq!((kept, room.decks[1].tempo), (1.0, b_before));
         drive(
@@ -5420,13 +5421,15 @@ mod tests {
         });
     }
 
-    /// SYNC on and off again on deck A, by the partner.
+    /// SYNC on and off again on deck A, by the partner, and off on B.
     fn sync_and_off(room: &mut RoomState) {
         partner(room, Action::Sync { deck: 0, on: true });
         assert!(room.decks[0].synced && room.decks[1].synced);
         partner(room, Action::Sync { deck: 0, on: false });
-        assert!(!room.decks[0].synced && !room.decks[1].synced);
+        assert!(!room.decks[0].synced && room.decks[1].synced);
         assert_eq!(room.decks[0].tempo, 1.0);
+        partner(room, Action::Sync { deck: 1, on: false });
+        assert!(!room.decks[1].synced);
     }
 
     /// How far (in tempo) a 14-bit fader moves between two positions.
@@ -5575,10 +5578,13 @@ mod tests {
         assert_eq!(sync(&room, &e), [0u8; 0]);
         drive(&mut e, &mut room, &[[0x90, 0x58, 127], [0x90, 0x58, 0]]);
         assert_eq!((sync(&room, &e), master(&room, &e)), (vec![0, 1], vec![1]));
-        // SHIFT + MASTER is nothing here; SHIFT + SYNC turns sync off.
+        // SHIFT + MASTER is nothing here; SHIFT + SYNC turns sync off, on
+        // that deck only.
         drive(&mut e, &mut room, &[[0x90, 0x60, 127], [0x90, 0x60, 0]]);
         assert_eq!(sync(&room, &e), [0, 1]);
         drive(&mut e, &mut room, &[[0x90, 0x5D, 127], [0x90, 0x5D, 0]]);
+        assert_eq!(sync(&room, &e), [1]);
+        drive(&mut e, &mut room, &[[0x91, 0x5D, 127], [0x91, 0x5D, 0]]);
         assert_eq!(sync(&room, &e), [0u8; 0]);
     }
 
@@ -7579,8 +7585,8 @@ mod tests {
         }
     }
 
-    /// An ejected deck's lights go out, but the headphone cue's, which is
-    /// the channel's.
+    /// An ejected deck's lights go out, but SYNC's (on until it's turned
+    /// off) and the headphone cue's, which is the channel's.
     #[test]
     fn an_ejected_decks_lights_go_out() {
         let e = MidiEngine::new(builtin_preset("DDJ-FLX6").unwrap(), 0.08);
@@ -7632,7 +7638,8 @@ mod tests {
         };
         assert!(lit(&room).len() > 5, "{:?}", lit(&room));
         go(&mut room, 2_000_000, Action::Eject { deck: 0 });
-        assert_eq!(lit(&room), [(0x90, 0x54)]);
+        // SYNC stays on until it's turned off.
+        assert_eq!(lit(&room), [(0x90, 0x58), (0x90, 0x54)]);
     }
 
     #[test]
