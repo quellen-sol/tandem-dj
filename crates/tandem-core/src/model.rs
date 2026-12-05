@@ -925,6 +925,11 @@ pub enum Action {
         /// Detected key (see [`DeckState::key`]), -1 unknown.
         #[serde(default = "no_key")]
         key: i8,
+        /// The loading booth's saved hot cues for this track, so every booth
+        /// starts with the same ones. Boxed, and left out when there are
+        /// none, so the common load stays small.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hot_cues: Option<Box<[Option<f64>; HOT_CUES]>>,
     },
     /// Replace the beatgrid of `track` (ignored if the deck has moved on to
     /// another track). None: no beat.
@@ -1827,6 +1832,7 @@ impl RoomState {
                 cue,
                 ref grid,
                 key,
+                ref hot_cues,
                 ..
             } => {
                 d.key = if (0..24).contains(&key) { key } else { -1 };
@@ -1844,7 +1850,10 @@ impl RoomState {
                 d.spin = None;
                 d.anchor_pos = cue.clamp(0.0, d.duration);
                 d.cue_point = d.anchor_pos;
-                d.hot_cues = [None; HOT_CUES];
+                let dur = d.duration;
+                d.hot_cues = hot_cues.as_deref().map_or([None; HOT_CUES], |h| {
+                    h.map(|c| c.filter(|p| p.is_finite()).map(|p| p.clamp(0.0, dur)))
+                });
                 d.clear_loop();
                 // Already let go (see `lets_go_of_roll`).
                 d.roll = None;
@@ -2628,6 +2637,7 @@ mod tests {
                     cue: 0.0,
                     grid: None,
                     key: -1,
+                    hot_cues: None,
                 },
             ));
             assert_eq!(s.decks[0].track == track, refused, "{kind:?}");
@@ -2656,6 +2666,7 @@ mod tests {
                 cue: 0.0,
                 grid: None,
                 key: -1,
+                hot_cues: None,
             },
         ));
         tl.insert(ev(2_000_000, 1, 2, Action::Play { deck: 0 }));
@@ -2687,6 +2698,7 @@ mod tests {
                     cue: 0.0,
                     grid: None,
                     key: -1,
+                    hot_cues: None,
                 },
             ),
             ev(
@@ -2700,6 +2712,7 @@ mod tests {
                     cue: 5.0,
                     grid: None,
                     key: -1,
+                    hot_cues: None,
                 },
             ),
             ev(500_000, 1, 2, Action::Play { deck: 0 }),
@@ -2768,6 +2781,7 @@ mod tests {
                 cue: 0.0,
                 grid: None,
                 key: -1,
+                hot_cues: None,
             },
         ));
         room.insert(ev(2_000_000, 1, 2, Action::Crossfader { v: 0.9 }));
@@ -2844,6 +2858,7 @@ mod tests {
                 cue: 0.0,
                 grid: None,
                 key: -1,
+                hot_cues: None,
             },
         );
         go(&mut s, 1_000_000, Action::Play { deck: 0 });
@@ -2878,6 +2893,7 @@ mod tests {
                 cue: 0.0,
                 grid: None,
                 key: -1,
+                hot_cues: None,
             },
         ));
         s.apply(&ev(0, 1, 2, Action::Play { deck: 0 }));
@@ -2928,6 +2944,7 @@ mod tests {
             cue: 20.0,
             grid: None,
             key: -1,
+            hot_cues: None,
         };
         s.apply(&ev(0, 1, 1, load));
         if playing {
@@ -3034,6 +3051,7 @@ mod tests {
             cue: 0.4,
             grid: None,
             key: -1,
+            hot_cues: None,
         };
         s.apply(&ev(0, 1, 1, load));
         s.apply(&ev(0, 1, 2, Action::Play { deck: 0 }));
@@ -3086,6 +3104,7 @@ mod tests {
             cue: 0.0,
             grid: BeatGrid::new(first_beat, bpm).map(Box::new),
             key: -1,
+            hot_cues: None,
         }
     }
 
@@ -4074,6 +4093,7 @@ mod tests {
                 cue: 0.0,
                 grid: BeatGrid::new(0.0, 120.0 + deck as f64).map(Box::new),
                 key,
+                hot_cues: None,
             };
             b.go(0.0, load);
         }
@@ -4159,6 +4179,7 @@ mod tests {
                     .filter(|_| grid)
                     .map(Box::new),
                 key,
+                hot_cues: None,
             };
             b.go(0.0, load);
         }
@@ -4219,6 +4240,7 @@ mod tests {
                 cue: 0.0,
                 grid: BeatGrid::new(0.0, 122.0).map(Box::new),
                 key: 7,
+                hot_cues: None,
             },
         );
         assert_eq!(b.s.master, Some(0));
@@ -4270,6 +4292,7 @@ mod tests {
                 cue: 0.0,
                 grid: BeatGrid::new(0.0, 121.0).map(Box::new),
                 key: 21,
+                hot_cues: None,
             },
         );
         sync(&mut b, 1, true);
@@ -4317,6 +4340,7 @@ mod tests {
                 cue: 0.0,
                 grid: None,
                 key: 16,
+                hot_cues: None,
             },
         );
         assert_eq!(key_of(&b, 1), (-5, true, true));
@@ -4675,6 +4699,7 @@ mod tests {
             cue: 12.5,
             grid: BeatGrid::new(0.2, 126.0).map(Box::new),
             key: 4,
+            hot_cues: None,
         };
         go(&mut s, 3_000_000, load);
         let b = s.decks[1];
@@ -4959,6 +4984,7 @@ mod tests {
                 cue: 0.0,
                 grid: BeatGrid::new(0.0, 120.0).map(Box::new),
                 key: 9 + 12,
+                hot_cues: None,
             },
         ));
         assert!(s.decks[0].key_lock, "key lock is on by default");
@@ -5298,6 +5324,7 @@ mod tests {
                 cue: 0.0,
                 grid: None,
                 key: -1,
+                hot_cues: None,
             },
         ));
         s.apply(&ev(0, 1, 2, Action::Play { deck: 0 }));
@@ -5421,6 +5448,7 @@ mod tests {
                 cue: 0.0,
                 grid: None,
                 key: -1,
+                hot_cues: None,
             },
         ));
         s.apply(&ev(0, 1, 2, Action::Seek { deck: 0, pos: 3.3 }));
@@ -5974,6 +6002,7 @@ mod tests {
                 cue: 0.0,
                 grid: None,
                 key: -1,
+                hot_cues: None,
             },
         ));
         s.apply(&ev(0, 1, 2, Action::Play { deck: 1 }));
@@ -6039,6 +6068,38 @@ mod tests {
     }
 
     #[test]
+    fn a_load_brings_its_hot_cues_and_old_loads_still_read() {
+        let mut cues = [None; HOT_CUES];
+        cues[1] = Some(12.5);
+        cues[5] = Some(900.0);
+        cues[6] = Some(f64::NAN);
+        let load = Action::Load {
+            deck: 1,
+            track: tid(3),
+            duration: 300.0,
+            cue: 0.0,
+            grid: None,
+            key: -1,
+            hot_cues: Some(Box::new(cues)),
+        };
+        let mut s = RoomState::default();
+        s.apply(&ev(0, 1, 1, load));
+        let d = s.decks[1];
+        assert_eq!(d.hot_cues[1], Some(12.5));
+        assert_eq!(d.hot_cues[5], Some(300.0), "clamped to the track");
+        assert_eq!(d.hot_cues[6], None);
+        // Recorded before hot cues travelled with a load: none.
+        let old = r#"{"a":"Load","deck":0,"track":"0101010101010101010101010101010101010101010101010101010101010101","duration":200.0,"cue":0.0,"grid":null,"key":-1}"#;
+        let a: Action = serde_json::from_str(old).unwrap();
+        assert!(matches!(a, Action::Load { hot_cues: None, .. }));
+        // And a load without any leaves the field out.
+        let json = serde_json::to_string(&a).unwrap();
+        assert!(!json.contains("hot_cues"), "{json}");
+        s.apply(&ev(1, 1, 2, a));
+        assert_eq!(s.decks[0].hot_cues, [None; HOT_CUES]);
+    }
+
+    #[test]
     fn hot_cue_from_pause_is_gated() {
         let mut s = RoomState::default();
         let mut seq = 0;
@@ -6056,6 +6117,7 @@ mod tests {
                 cue: 0.0,
                 grid: None,
                 key: -1,
+                hot_cues: None,
             },
         );
         go(&mut s, 0, Action::Seek { deck: 0, pos: 30.0 });
@@ -6505,6 +6567,7 @@ mod tests {
             cue: 0.0,
             grid: None,
             key: -1,
+            hot_cues: None,
         }
     }
 

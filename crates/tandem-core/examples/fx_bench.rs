@@ -121,6 +121,7 @@ fn timeline(audio: &TrackAudio, on: &[(u8, u8, FxKind)]) -> Timeline {
             cue: 0.0,
             grid: BeatGrid::new(0.0, 124.0).map(Box::new),
             key: -1,
+            hot_cues: None,
         },
     ));
     tl.insert(event(2, Action::Play { deck: 0 }));
