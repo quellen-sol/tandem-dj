@@ -1009,6 +1009,15 @@ pub enum Action {
         deck: u8,
         slot: u8,
     },
+    /// Put hot cue `slot` at `pos` (clamped to the track), replacing
+    /// whatever was there, without jumping: the Drop Matcher's markers.
+    /// Ignored if the deck has moved on to another track.
+    SetHotCue {
+        deck: u8,
+        track: TrackId,
+        slot: u8,
+        pos: f64,
+    },
     /// LOOP IN: a loop starts at the playhead, and LOOP OUT ends it. While
     /// looping, it moves the start of the loop to the playhead instead.
     /// `quantize` (the pressing DJ's setting): on the nearest beat instead,
@@ -1166,6 +1175,7 @@ impl Action {
             | HotCue { deck, .. }
             | HotCueUp { deck, .. }
             | ClearHotCue { deck, .. }
+            | SetHotCue { deck, .. }
             | LoopIn { deck, .. }
             | LoopOut { deck, .. }
             | Reloop { deck }
@@ -1972,6 +1982,15 @@ impl RoomState {
                     *h = None;
                 }
             }
+            Action::SetHotCue {
+                track, slot, pos, ..
+            } => {
+                if d.track == Some(track) && pos.is_finite() {
+                    if let Some(h) = d.hot_cues.get_mut(slot as usize) {
+                        *h = Some(pos.clamp(0.0, d.duration.max(0.0)));
+                    }
+                }
+            }
             Action::LoopIn { quantize, .. } => {
                 if d.track.is_none() {
                     return;
@@ -2358,7 +2377,7 @@ fn lets_go_of_roll(action: &Action, d: &DeckState) -> bool {
         | Action::BeatLoop { .. }
         | Action::LoopHalve { .. }
         | Action::LoopDouble { .. } => true,
-        // Jumping to a hot cue; setting one doesn't jump.
+        // Jumping to a hot cue; setting one (`SetHotCue` too) doesn't jump.
         Action::HotCue { slot, .. } => d.hot_cues.get(slot as usize).is_some_and(|h| h.is_some()),
         // Ending a preview from a pause jumps back.
         Action::CueUp { .. } => d.cue_preview && d.preview_slot.is_none(),
@@ -5715,7 +5734,7 @@ mod tests {
     fn sync_move(rng: &mut fastrand::Rng, loaded: &mut u8) -> Action {
         let deck = rng.u8(0..DECKS as u8);
         let slot = rng.u8(0..2);
-        match rng.u32(0..34) {
+        match rng.u32(0..35) {
             0..=4 => Action::Sync { deck, on: true },
             5..=7 => Action::Sync { deck, on: false },
             8..=11 => Action::Master { deck },
@@ -5748,6 +5767,13 @@ mod tests {
             },
             31 => Action::Relock { deck },
             32 => roll(deck, 1.0, rng.bool()),
+            33 => Action::SetHotCue {
+                deck,
+                // Often the track that's on it (see the loads above).
+                track: tid(*loaded),
+                slot,
+                pos: 300.0 * rng.f64(),
+            },
             _ => Action::Volume {
                 deck,
                 v: rng.u8(0..2) as f32,
@@ -5959,6 +5985,57 @@ mod tests {
         s.apply(&ev(21_000_000, 1, 5, Action::HotCueUp { deck: 1, slot: 2 }));
         assert!(s.decks[1].playing && !s.decks[1].cue_preview);
         assert!((s.decks[1].position_at(22_000_000) - 12.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn set_hot_cue_places_a_cue_without_jumping() {
+        let mut s = RoomState::default();
+        s.apply(&ev(0, 1, 1, grid_load(0, 1, 120.0, 0.0)));
+        s.apply(&ev(0, 1, 2, Action::Play { deck: 0 }));
+        s.apply(&ev(1_000_000, 1, 3, Action::HotCue { deck: 0, slot: 2 }));
+        assert_eq!(s.decks[0].hot_cues[2], Some(1.0));
+        let set = |slot, pos| Action::SetHotCue {
+            deck: 0,
+            track: tid(1),
+            slot,
+            pos,
+        };
+        // An empty slot and a set one, both by another DJ: no jump.
+        s.apply(&ev(2_000_000, 2, 1, set(0, 64.0)));
+        s.apply(&ev(2_000_000, 2, 2, set(2, 32.5)));
+        let d = s.decks[0];
+        assert_eq!(d.hot_cues[0], Some(64.0));
+        assert_eq!(d.hot_cues[2], Some(32.5));
+        assert!(d.playing && (d.position_at(3_000_000) - 3.0).abs() < 1e-9);
+        assert_eq!(d.last_touch, 2);
+        // Clamped to the track; slots past the eighth and NaN do nothing.
+        s.apply(&ev(2_100_000, 2, 3, set(1, 900.0)));
+        s.apply(&ev(2_100_000, 2, 4, set(9, 5.0)));
+        s.apply(&ev(2_100_000, 2, 5, set(3, f64::NAN)));
+        assert_eq!(s.decks[0].hot_cues[1], Some(300.0));
+        assert_eq!(s.decks[0].hot_cues[3], None);
+        // Meant for a track that has gone: ignored.
+        s.apply(&ev(2_200_000, 1, 4, Action::Pause { deck: 0 }));
+        s.apply(&ev(2_300_000, 1, 5, grid_load(0, 2, 128.0, 0.0)));
+        s.apply(&ev(2_400_000, 2, 6, set(0, 10.0)));
+        assert_eq!(s.decks[0].hot_cues, [None; HOT_CUES]);
+        // A held roll carries on: setting a hot cue isn't a jump.
+        s.apply(&ev(3_000_000, 1, 6, Action::Play { deck: 0 }));
+        s.apply(&ev(3_100_000, 1, 7, roll(0, 1.0, true)));
+        let before = s.decks[0].roll;
+        s.apply(&ev(
+            3_200_000,
+            2,
+            7,
+            Action::SetHotCue {
+                deck: 0,
+                track: tid(2),
+                slot: 4,
+                pos: 20.0,
+            },
+        ));
+        assert!(before.is_some() && s.decks[0].roll == before);
+        assert_eq!(s.decks[0].hot_cues[4], Some(20.0));
     }
 
     #[test]

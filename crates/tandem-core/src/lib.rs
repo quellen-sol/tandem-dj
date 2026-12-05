@@ -15,6 +15,8 @@
 //! * [`meter`] — channel and master level meters, measured by the live lane.
 //! * [`spin`] — a record let go mid-spin running on and slowing down.
 //! * [`grid`] — beatgrids: markers, bars, and the edits a DJ can make.
+//! * [`drop_match`] — the Drop Matcher: when to start a track so two
+//!   moments of two tracks play together.
 //! * [`net`] / [`files`] — rooms over TCP and track transfer.
 //! * [`mapping`] / [`wizard`] / [`deck_check`] / [`jog_check`] — MIDI
 //!   controller mappings, the step-by-step setup that writes one, and the
@@ -27,6 +29,7 @@ pub mod audio;
 pub mod clock;
 pub mod config;
 pub mod deck_check;
+pub mod drop_match;
 pub mod files;
 pub mod fx;
 pub mod grid;
