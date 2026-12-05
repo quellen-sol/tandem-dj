@@ -109,6 +109,13 @@ impl TandemApp {
         self.wizard_window(ctx);
         self.deck_check_window(ctx);
         self.jog_check_window(ctx);
+        // A broadcaster only watches: no Drop Matcher.
+        if !matches!(
+            view.link.role,
+            tandem_core::session::RoleView::Broadcasting { .. }
+        ) {
+            self.drop_match_window(ctx, view);
+        }
         self.terms_window(ctx);
     }
 

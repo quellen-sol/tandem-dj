@@ -390,6 +390,10 @@ pub struct UiState {
     pub deck_check: Option<crate::ui_deck_check::DeckCheckUi>,
     /// The jog wheel check, while it's open.
     pub jog_check: Option<crate::ui_jog_check::JogCheckUi>,
+    /// The Drop Matcher, while it's open.
+    pub drop_match: Option<crate::ui_drop_match::DropMatchUi>,
+    /// "▶ B" flags the Drop Matcher put on hot cues (this booth only).
+    pub drop_flags: Vec<crate::ui_drop_match::DropFlag>,
     pub show_terms: bool,
     pub host_open: bool,
     pub join_open: bool,
@@ -459,6 +463,9 @@ pub struct UiState {
 /// (`PretendDj::named`), half way through step N, or with every step done
 /// (`N!` presses PLAY at step N; `+relearned` starts with the wheels learned
 /// as counting around 64, and `+fix` clicks "Fix the mapping").
+/// `--dev-drop-match [place]` (with the demo) opens the Drop Matcher once
+/// the demo plays: deck A's moment 32 bars on from where it starts, deck
+/// B's on its 33.1, 16 bars before; `place` then clicks "Place hot cues".
 pub struct DevOpts {
     pub screenshot: Option<PathBuf>,
     pub shot_frame: u64,
@@ -481,6 +488,8 @@ pub struct DevOpts {
     pub drag: Option<([f32; 4], bool)>,
     pub jog_check: Option<String>,
     pub crate_demo: bool,
+    /// `--dev-drop-match [place]`.
+    pub drop_match: Option<String>,
     pub crate_step: u8,
     /// The window has been checked against the screen (`fit_window`).
     pub fitted: bool,
@@ -608,6 +617,8 @@ impl TandemApp {
             wizard: None,
             deck_check: None,
             jog_check: None,
+            drop_match: None,
+            drop_flags: Vec::new(),
             show_terms: false,
             host_open: false,
             join_open: false,
@@ -1704,11 +1715,24 @@ impl TandemApp {
         if self.dev.demo_started {
             self.dev_eject(f);
         }
+        if let (Some(how), true) = (self.dev.drop_match.clone(), self.dev.demo_started) {
+            if let Some(g) = view.decks[0].state.grid {
+                self.dev.drop_match = None;
+                let a = (g.beat_at(60.0) / 4.0).round() * 4.0 + 128.0;
+                let mut ui = crate::ui_drop_match::DropMatchUi::dev(
+                    [a, 128.0],
+                    tandem_core::drop_match::Lead::Bars(16),
+                );
+                ui.dev_place = how == "place";
+                self.ui.drop_match = Some(ui);
+            }
+        }
         // Try to load onto deck A while it plays, so the screenshot shows
         // the toast refusing it.
         if self.dev.demo
             && self.dev.demo_started
             && self.dev.eject.is_none()
+            && self.ui.drop_match.is_none()
             && f == self.dev.shot_frame.saturating_sub(40)
         {
             if let Some(item) = self.item_at(2, view) {

@@ -12,7 +12,7 @@
 //! shows it is `ui_drop_match.rs` in the app.
 
 use crate::grid::{BeatGrid, BEATS_PER_BAR};
-use crate::model::DeckState;
+use crate::model::{DeckState, RoomState, DECKS};
 
 /// How far before the moment the incoming track starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +163,30 @@ pub fn fmt_beats(beats: f64) -> String {
 pub fn fmt_secs(s: f64) -> String {
     let s = s.max(0.0).round() as i64;
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// The decks the matcher starts on: (playing, coming in). Playing is the
+/// sync master if it has a track, otherwise a deck that's playing,
+/// otherwise the first deck with a track. Coming in is another deck with a
+/// track, the one across the crossfader first (A and B, C and D), as
+/// [`RoomState::mix_partner`] looks. With one track only: (None, its deck).
+/// None with no track at all.
+pub fn pick_decks(room: &RoomState) -> Option<(Option<usize>, usize)> {
+    let has = |d: usize| room.decks[d].track.is_some();
+    let playing = room
+        .master
+        .map(usize::from)
+        .filter(|&m| m < DECKS && has(m))
+        .or_else(|| (0..DECKS).find(|&d| has(d) && room.decks[d].playing))
+        .or_else(|| (0..DECKS).find(|&d| has(d)))?;
+    let partner = playing ^ 1;
+    let incoming = std::iter::once(partner)
+        .chain((0..DECKS).filter(|&d| d != playing && d != partner))
+        .find(|&d| has(d));
+    Some(match incoming {
+        Some(i) => (Some(playing), i),
+        None => (None, playing),
+    })
 }
 
 /// When to start `incoming` so its moment plays together with `playing`'s
@@ -660,6 +684,28 @@ mod tests {
             0,
         );
         assert_eq!(r, Err(Problem::NoGrid { incoming: true }));
+    }
+
+    #[test]
+    fn picks_the_master_then_its_partner() {
+        let mut room = RoomState::default();
+        assert_eq!(pick_decks(&room), None);
+        let track = Some(TrackId([2; 32]));
+        room.decks[2].track = track;
+        assert_eq!(pick_decks(&room), Some((None, 2)));
+        room.decks[0].track = track;
+        room.decks[3].track = track;
+        // Nothing playing: the first deck with a track, and its partner
+        // across the crossfader comes first only if it has a track.
+        assert_eq!(pick_decks(&room), Some((Some(0), 2)));
+        room.decks[3].playing = true;
+        assert_eq!(pick_decks(&room), Some((Some(3), 2)));
+        room.master = Some(0);
+        room.decks[1].track = track;
+        assert_eq!(pick_decks(&room), Some((Some(0), 1)));
+        // A master with no track doesn't count.
+        room.decks[0].track = None;
+        assert_eq!(pick_decks(&room), Some((Some(3), 2)));
     }
 
     #[test]

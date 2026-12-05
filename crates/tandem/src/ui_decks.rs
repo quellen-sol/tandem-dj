@@ -57,6 +57,9 @@ const FOUR_ROW_MIN_H: f32 = FOUR_ROW_H - 2.0 * (OVERVIEW_H - OVERVIEW_MIN_H) - 2
 const WAVE_GAP: f32 = 6.0;
 /// The top bar shows the room's address and clock spread from this width.
 const TOP_BAR_FULL_W: f32 = 1300.0;
+/// Below this width the Drop Matcher's toggle says just "Drop", so a room's
+/// status still fits beside the buttons on the smallest window.
+const TOP_BAR_SHORT_W: f32 = 1100.0;
 /// Scrolling waveform heights, two decks then four: the most they grow to,
 /// what the library leaves room for, and the least they ever get (the
 /// controls above them scroll instead).
@@ -78,7 +81,7 @@ pub(crate) const SYNC_BLUE: Color32 = Color32::from_rgb(40, 120, 200);
 const MASTER_ORANGE: Color32 = Color32::from_rgb(200, 110, 25);
 /// MATCH KEY while key sync is on: brighter than KEY LOCK's purple.
 const KEY_SYNC_PURPLE: Color32 = Color32::from_rgb(150, 90, 230);
-const HOT_CUE_COLORS: [Color32; 8] = [
+pub(crate) const HOT_CUE_COLORS: [Color32; 8] = [
     Color32::from_rgb(230, 60, 60),
     Color32::from_rgb(255, 160, 40),
     Color32::from_rgb(240, 220, 60),
@@ -354,7 +357,8 @@ impl TandemApp {
             ui.add_space(4.0);
             // On a narrow window the address and the clock spread move into
             // hover text, so the room's status doesn't run into the buttons.
-            let narrow = ui.available_width() < TOP_BAR_FULL_W;
+            let full_w = ui.available_width();
+            let narrow = full_w < TOP_BAR_FULL_W;
             let detail = |ui: &mut egui::Ui, room: egui::Response, text: String| {
                 if narrow {
                     room.on_hover_text(text);
@@ -472,6 +476,8 @@ impl TandemApp {
                             self.settings.fx_strip = !open;
                             self.mark_dirty();
                         }
+                        let short = full_w < TOP_BAR_SHORT_W;
+                        self.drop_match_toggle(ui, if short { "Drop" } else { "Drop match" });
                     }
                 });
             });
@@ -643,6 +649,18 @@ impl TandemApp {
             .clamp(WAVE_MIN_H[w], WAVE_MAX_H[w]);
         for d in 0..n {
             let rect = scrolling_waveform(ui, d, &view.decks[d], view.now, h, self.ui.grid_edit[d]);
+            let st = &view.decks[d].state;
+            if st.track.is_some() {
+                let pos = st.position_at(view.now);
+                let span = 8.0 * st.tempo.max(0.05);
+                let p = ui.painter_at(rect);
+                for (at, other) in self.drop_flags(view, d) {
+                    let x = rect.center().x + ((at - pos) / span) as f32 * rect.width();
+                    if rect.x_range().contains(x) {
+                        crate::ui_drop_match::paint_flag(&p, x, rect.top() + 2.0, other, 11.0);
+                    }
+                }
+            }
             if wave_dragged(ui, d, rect) {
                 self.carry_track(ui.ctx(), d, view);
             }
@@ -1172,7 +1190,17 @@ impl TandemApp {
         height: f32,
     ) {
         let (dv, grid_edit) = (&view.decks[d], self.ui.grid_edit[d]);
-        match overview(ui, dv, pos, DECK_COLORS[d], grid_edit, height, true) {
+        let (rect, used) = overview_at(ui, dv, pos, DECK_COLORS[d], grid_edit, height, true);
+        let dur = dv.state.duration;
+        if dur > 0.0 {
+            let p = ui.painter_at(rect);
+            let size = (height * 0.42).clamp(9.0, 11.0);
+            for (at, other) in self.drop_flags(view, d) {
+                let x = rect.left() + (at / dur) as f32 * rect.width();
+                crate::ui_drop_match::paint_flag(&p, x, rect.top(), other, size);
+            }
+        }
+        match used {
             Some(OverviewUse::Seek(pos)) => self.pending.push(Action::Seek { deck: d as u8, pos }),
             Some(OverviewUse::Carry) => self.carry_track(ui.ctx(), d, view),
             None => {}
@@ -2958,6 +2986,19 @@ pub(crate) fn overview(
     height: f32,
     seekable: bool,
 ) -> Option<OverviewUse> {
+    overview_at(ui, dv, pos, col, grid_edit, height, seekable).1
+}
+
+/// [`overview`], and where it was drawn.
+pub(crate) fn overview_at(
+    ui: &mut egui::Ui,
+    dv: &DeckView,
+    pos: f64,
+    col: Color32,
+    grid_edit: bool,
+    height: f32,
+    seekable: bool,
+) -> (Rect, Option<OverviewUse>) {
     let sense = if seekable {
         Sense::click_and_drag()
     } else {
@@ -3025,7 +3066,7 @@ pub(crate) fn overview(
         );
         let home = rect.expand2(CARRY_OUT);
         if carries(&resp, home) {
-            return Some(OverviewUse::Carry);
+            return (rect, Some(OverviewUse::Carry));
         }
         // Not a seek: a drag let go of outside, or anywhere once it carries
         // the track (even back in here), or stopped by Escape, with the
@@ -3036,11 +3077,11 @@ pub(crate) fn overview(
         if resp.clicked() || let_go {
             if let Some(pp) = resp.interact_pointer_pos().filter(|p| home.contains(*p)) {
                 let x = ((pp.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                return Some(OverviewUse::Seek(x as f64 * dur));
+                return (rect, Some(OverviewUse::Seek(x as f64 * dur)));
             }
         }
     }
-    None
+    (rect, None)
 }
 
 /// "ROLL ½" while a loop roll is held (the BEAT JUMP pads on a DDJ-FLX6).
