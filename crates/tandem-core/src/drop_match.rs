@@ -13,11 +13,13 @@
 
 use crate::grid::{BeatGrid, BEATS_PER_BAR};
 use crate::model::{DeckState, RoomState, DECKS};
+use serde::{Deserialize, Serialize};
 
 /// How far before the moment the incoming track starts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Lead {
     /// From the incoming deck's CUE point.
+    #[default]
     Cue,
     /// This many bars of the playing track.
     Bars(u32),

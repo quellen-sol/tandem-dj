@@ -1,13 +1,17 @@
 //! The Drop Matcher window: pick a moment on each of two decks (two drops,
 //! say), and it says when to start the incoming one so they play together,
 //! and offers to mark it with hot cues. A floating window, so the decks
-//! stay usable behind it. The counting is `tandem_core::drop_match`.
+//! stay usable behind it, or a window of its own to put on another screen.
+//! The counting is `tandem_core::drop_match`. What the DJ sets (the decks,
+//! the lead-in, the hot cue slots, the tick boxes, where the window is) is
+//! kept in the settings ([`DropMatchPrefs`]).
 
 use crate::app::TandemApp;
 use crate::ui_decks::{AMBER, DECK_COLORS, GREEN, HOT_CUE_COLORS};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, FontId, Layout, Rect, RichText, Sense, Stroke,
 };
+use tandem_core::config::DropMatchPrefs;
 use tandem_core::drop_match::{self as dm, Lead, Plan, Problem, Short, Side, LEAD_BARS};
 use tandem_core::grid::BeatGrid;
 use tandem_core::model::{Action, DeckState, TrackId, DECKS, HOT_CUES};
@@ -17,6 +21,10 @@ use tandem_core::session::{deck_letter, DeckView, SessionView};
 const SAME_POS: f64 = 0.005;
 const CONTENT_W: f32 = 600.0;
 const PAD: egui::Vec2 = vec2(20.0, 18.0);
+/// The margin round the content in a window of its own, and that window's
+/// least width.
+const OWN_MARGIN: f32 = 14.0;
+const OWN_MIN_W: f32 = CONTENT_W + 2.0 * OWN_MARGIN;
 
 /// The mark rows, in order.
 const START_PLAYING: usize = 0;
@@ -40,8 +48,14 @@ pub struct DropMatchUi {
     /// (one box for both), and parking.
     marks: [bool; 5],
     /// Hot cue slots the DJ picked for each mark row (None: the first
-    /// empty one).
+    /// empty one). They go with the role, not the deck: the start on the
+    /// playing deck stays hot cue 8, say, whichever deck that is.
     slots: [Option<u8>; 4],
+    /// The decks the DJ picked or swapped: playing, then incoming. They're
+    /// used whenever both have a track.
+    pref_decks: Option<[u8; 2]>,
+    /// The window of its own, while there is one.
+    own: Option<OwnWindow>,
     /// `--dev-drop-match`: moments to pick once the decks are known.
     dev_moments: Option<[f64; 2]>,
     /// `--dev-drop-match place`: click **Place hot cues** once.
@@ -60,11 +74,37 @@ impl Default for DropMatchUi {
             lead: Lead::Cue,
             marks: [true, true, false, false, true],
             slots: [None; 4],
+            pref_decks: None,
+            own: None,
             dev_moments: None,
             dev_place: false,
             content_h: 0.0,
         }
     }
+}
+
+/// The Drop Matcher's own window: what it was made with, which has to stay
+/// the same from frame to frame (egui moves or resizes a window whose
+/// builder changes), and what it has been asked for since.
+#[derive(Clone, Copy, Debug)]
+struct OwnWindow {
+    size: egui::Vec2,
+    at: Option<egui::Pos2>,
+    /// Where its corner belongs, in screen pixels, until it has been put
+    /// there: screens with different scaling can leave a new window short.
+    want_px: Option<[i32; 2]>,
+    /// The height last asked for (the content's).
+    fit_h: f32,
+    /// Its place has been written to the log.
+    logged: bool,
+}
+
+/// What was clicked in the window this frame.
+#[derive(Clone, Copy, Debug, Default)]
+struct Clicks {
+    close: bool,
+    /// **Own window** or **Back into Tandem**.
+    own_window: bool,
 }
 
 /// "▶ B" on the playing deck's waveforms, at the hot cue placed to start
@@ -135,18 +175,53 @@ fn letter(d: usize) -> char {
 }
 
 impl DropMatchUi {
-    /// `--dev-drop-match`: these moments (beat counts on the playing and
-    /// the incoming deck), once both have a beatgrid, and this lead-in.
-    pub fn dev(moments: [f64; 2], lead: Lead) -> Self {
+    /// The window as the DJ last left it.
+    pub fn new(prefs: &DropMatchPrefs) -> Self {
+        let p = prefs.clean();
         Self {
-            dev_moments: Some(moments),
-            lead,
+            lead: p.lead,
+            marks: p.marks,
+            slots: p.slots,
+            pref_decks: p.decks,
             ..Self::default()
         }
     }
 
+    /// `--dev-drop-match`: these moments (beat counts on the playing and
+    /// the incoming deck), once both have a beatgrid, and this lead-in.
+    pub fn dev(moments: [f64; 2], lead: Lead, prefs: &DropMatchPrefs) -> Self {
+        Self {
+            dev_moments: Some(moments),
+            lead,
+            ..Self::new(prefs)
+        }
+    }
+
+    /// Write what the DJ has set into `prefs`. True if anything changed.
+    fn remember(&self, prefs: &mut DropMatchPrefs) -> bool {
+        let new = DropMatchPrefs {
+            decks: self.pref_decks,
+            slots: self.slots,
+            marks: self.marks,
+            lead: self.lead,
+            ..*prefs
+        };
+        let changed = new != *prefs;
+        *prefs = new;
+        changed
+    }
+
+    /// The DJ chose these decks: remember them.
+    fn chose_decks(&mut self) {
+        self.pref_decks = match (self.playing, self.incoming) {
+            (Some(p), Some(i)) => Some([p as u8, i as u8]),
+            _ => self.pref_decks,
+        };
+    }
+
     /// Keep up with the decks: a track replaced, ejected or loaded picks
-    /// the decks again, and a new track's moment comes from its playhead.
+    /// the decks again (the ones the DJ chose, while both have a track),
+    /// and a new track's moment comes from its playhead.
     fn refresh(&mut self, view: &SessionView) {
         let now: [(Option<TrackId>, bool); DECKS] = std::array::from_fn(|d| {
             let st = &view.decks[d].state;
@@ -168,7 +243,7 @@ impl DropMatchUi {
             // One track, and now there's another to match it with.
             && (self.playing.is_some() || (0..DECKS).filter(|&d| has(d)).count() < 2);
         if !roles_hold {
-            match dm::pick_decks(&view.room) {
+            match chosen_decks(self.pref_decks, has).or_else(|| dm::pick_decks(&view.room)) {
                 Some((p, i)) => {
                     self.playing = p;
                     self.incoming = Some(i);
@@ -178,7 +253,6 @@ impl DropMatchUi {
                     self.incoming = None;
                 }
             }
-            self.slots = [None; 4];
         }
         self.seen = Some(now);
         if let (Some(m), Some(p), Some(i)) = (self.dev_moments, self.playing, self.incoming) {
@@ -194,7 +268,7 @@ impl DropMatchUi {
         if let (Some(p), Some(i)) = (self.playing, self.incoming) {
             self.playing = Some(i);
             self.incoming = Some(p);
-            self.slots = [None; 4];
+            self.chose_decks();
         }
     }
 
@@ -218,7 +292,22 @@ impl DropMatchUi {
         } else {
             self.playing = Some(d);
         }
-        self.slots = [None; 4];
+        self.chose_decks();
+    }
+
+    /// The DJ picked hot cue `slot` for mark row `row` (None: back to the
+    /// first empty one). The other mark on the same deck can't have it too.
+    fn pick_slot(&mut self, row: usize, slot: Option<u8>) {
+        self.slots[row] = slot;
+        let other = match row {
+            START_PLAYING => MEET_PLAYING,
+            MEET_PLAYING => START_PLAYING,
+            START_INCOMING => MEET_INCOMING,
+            _ => START_INCOMING,
+        };
+        if slot.is_some() && self.slots[other] == slot {
+            self.slots[other] = None;
+        }
     }
 }
 
@@ -226,15 +315,32 @@ impl TandemApp {
     /// The top bar's **Drop match** toggle.
     pub(crate) fn drop_match_toggle(&mut self, ui: &mut egui::Ui, label: &str) {
         let open = self.ui.drop_match.is_some();
+        let own = self.settings.drop_match.own_window;
+        let mut tip = String::from("The Drop Matcher: pick a moment on two tracks (two drops, say) and it works out when to start the incoming one so they play together, and can mark it with hot cues.");
+        if own {
+            tip.push_str(
+                "\n\nIt has a window of its own. Right-click to bring it back into this one.",
+            );
+        }
         let r = ui
             .add(egui::SelectableLabel::new(open, label))
-            .on_hover_text("The Drop Matcher: pick a moment on two tracks (two drops, say) and it works out when to start the incoming one so they play together, and can mark it with hot cues.");
+            .on_hover_text(tip);
         if r.clicked() {
             self.ui.drop_match = if open {
                 None
             } else {
-                Some(DropMatchUi::default())
+                Some(DropMatchUi::new(&self.settings.drop_match))
             };
+        }
+        // The way back if its own window is somewhere it can't be reached.
+        if r.secondary_clicked() && own {
+            self.settings.drop_match.own_window = false;
+            self.mark_dirty();
+            if let Some(st) = self.ui.drop_match.as_mut() {
+                st.own = None;
+            } else {
+                self.ui.drop_match = Some(DropMatchUi::new(&self.settings.drop_match));
+            }
         }
     }
 
@@ -255,8 +361,97 @@ impl TandemApp {
             return;
         };
         st.refresh(view);
+        let mut clicks = Clicks::default();
+        // Where the window of its own is now: its corner in screen pixels
+        // and its width in points.
+        let mut place = None;
+        if self.settings.drop_match.own_window {
+            let prefs = self.settings.drop_match.clean();
+            let content_h = st.content_h;
+            let own = *st.own.get_or_insert_with(|| {
+                let at = prefs.window_px.and_then(|px| on_screen(ctx, px));
+                let h = if content_h > 0.0 {
+                    content_h + 2.0 * OWN_MARGIN
+                } else {
+                    640.0
+                };
+                OwnWindow {
+                    size: vec2(prefs.window_w.unwrap_or(0.0).max(OWN_MIN_W), h),
+                    at,
+                    want_px: prefs.window_px.filter(|_| at.is_some()),
+                    fit_h: 0.0,
+                    logged: false,
+                }
+            });
+            let mut builder = egui::ViewportBuilder::default()
+                .with_title("Tandem Drop Matcher")
+                .with_inner_size(own.size)
+                .with_min_inner_size([OWN_MIN_W, 160.0]);
+            if let Some(at) = own.at {
+                builder = builder.with_position(at);
+            }
+            // An immediate viewport, like the broadcast window: drawn inside
+            // the main window's frame, with the same view of the room.
+            let id = egui::ViewportId::from_hash_of("tandem-drop-match");
+            ctx.show_viewport_immediate(id, builder, |ctx, class| {
+                if class == egui::ViewportClass::Embedded {
+                    // No second window here: inside the main one after all.
+                    clicks = self.drop_match_inside(ctx, &mut st, view);
+                    return;
+                }
+                let frame = egui::Frame::new()
+                    .fill(ctx.style().visuals.window_fill())
+                    .inner_margin(OWN_MARGIN);
+                egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+                    let h = egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            clicks = self.drop_match_body(ui, &mut st, view, true);
+                        })
+                        .content_size
+                        .y;
+                    st.content_h = h;
+                });
+                place = own_window_upkeep(ctx, &mut st);
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    clicks.close = true;
+                }
+            });
+        } else {
+            st.own = None;
+            clicks = self.drop_match_inside(ctx, &mut st, view);
+        }
+        let prefs = &mut self.settings.drop_match;
+        let mut dirty = st.remember(prefs);
+        if let Some((px, w)) = place {
+            if prefs.window_px != Some(px) || prefs.window_w != Some(w) {
+                prefs.window_px = Some(px);
+                prefs.window_w = Some(w);
+                dirty = true;
+            }
+        }
+        if clicks.own_window {
+            prefs.own_window = !prefs.own_window;
+            st.own = None;
+            dirty = true;
+        }
+        if dirty {
+            self.mark_dirty();
+        }
+        if !clicks.close {
+            self.ui.drop_match = Some(st);
+        }
+    }
+
+    /// The Drop Matcher as a window inside Tandem's.
+    fn drop_match_inside(
+        &mut self,
+        ctx: &egui::Context,
+        st: &mut DropMatchUi,
+        view: &SessionView,
+    ) -> Clicks {
         let mut open = true;
-        let mut close = false;
+        let mut clicks = Clicks::default();
         let max_h = (ctx.screen_rect().height() - 130.0).max(200.0);
         egui::Window::new("Drop Matcher")
             .open(&mut open)
@@ -275,27 +470,29 @@ impl TandemApp {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.set_width(CONTENT_W);
-                        close = self.drop_match_body(ui, &mut st, view);
+                        clicks = self.drop_match_body(ui, st, view, false);
                     })
                     .content_size
                     .y;
                 st.content_h = h;
             });
-        if open && !close {
-            self.ui.drop_match = Some(st);
-        }
+        clicks.close |= !open;
+        clicks
     }
 
-    /// The window's content. True when **Close** was clicked.
+    /// The window's content, and what was clicked in it. `own`: it's in a
+    /// window of its own.
     fn drop_match_body(
         &mut self,
         ui: &mut egui::Ui,
         st: &mut DropMatchUi,
         view: &SessionView,
-    ) -> bool {
+        own: bool,
+    ) -> Clicks {
         let Some(inc) = st.incoming else {
             ui.label("Load a track onto a deck, and pick the moment to match on it.");
-            return footer(ui, false).0;
+            let (close, _, own_window) = footer(ui, false, own);
+            return Clicks { close, own_window };
         };
         let play = st.playing;
         let side = |d: usize| Side {
@@ -346,7 +543,7 @@ impl TandemApp {
             self.mark_rows(ui, st, view, p, &marks);
         }
         let can_place = plan.is_ok() && !actions(st, view, &plan, &marks).0.is_empty();
-        let (close, mut place) = footer(ui, can_place);
+        let (close, mut place, own_window) = footer(ui, can_place, own);
         if st.dev_place && st.dev_moments.is_none() && can_place {
             st.dev_place = false;
             place = true;
@@ -354,7 +551,7 @@ impl TandemApp {
         if place {
             self.place(st, view, &plan, &marks);
         }
-        close
+        Clicks { close, own_window }
     }
 
     fn deck_rows(&mut self, ui: &mut egui::Ui, st: &mut DropMatchUi, view: &SessionView, k: f64) {
@@ -653,29 +850,168 @@ fn marks(st: &DropMatchUi, view: &SessionView, plan: &Result<Plan, Problem>) -> 
         st.playing.zip(p.playing_meet),
         st.playing.map(|_| (inc, p.meet)),
     ];
-    let mut taken: Vec<(usize, usize)> = Vec::new();
+    // Each row's deck and position, and a hot cue already there.
+    let mut found: [Option<(usize, f64, Option<usize>)>; 4] = [None; 4];
     for (row, t) in targets.iter().enumerate() {
         let Some((deck, pos)) = *t else { continue };
         let cues = &view.decks[deck].state.hot_cues;
         let already = (0..HOT_CUES).find(|&s| cues[s].is_some_and(|h| (h - pos).abs() < SAME_POS));
-        let slot = match already {
-            Some(_) => None,
-            None => st.slots[row].map(usize::from).or_else(|| {
-                (0..HOT_CUES).find(|&s| cues[s].is_none() && !taken.contains(&(deck, s)))
-            }),
+        found[row] = Some((deck, pos, already));
+    }
+    let needs = found.map(|f| f.filter(|f| f.2.is_none()).map(|f| f.0));
+    let slots = assign_slots(&st.slots, &needs, |deck, s| {
+        view.decks[deck].state.hot_cues[s].is_some()
+    });
+    for (row, f) in found.iter().enumerate() {
+        let Some((deck, pos, already)) = *f else {
+            continue;
         };
-        if let Some(s) = slot {
-            taken.push((deck, s));
-        }
         out[row] = Some(Mark {
             deck,
             pos,
             already,
-            slot,
-            replaces: slot.and_then(|s| cues[s]),
+            slot: slots[row],
+            replaces: slots[row].and_then(|s| view.decks[deck].state.hot_cues[s]),
         });
     }
     out
+}
+
+/// The hot cue slot for each mark row that needs one (`needs`: its deck).
+/// The slots the DJ picked come first, in use or not, so a row left to the
+/// first empty slot never lands on one of them; then each other row takes
+/// the first empty slot (`set(deck, slot)`: in use) no row before it has on
+/// that deck. None: every slot is set and none was picked.
+fn assign_slots(
+    picked: &[Option<u8>; 4],
+    needs: &[Option<usize>; 4],
+    set: impl Fn(usize, usize) -> bool,
+) -> [Option<usize>; 4] {
+    let mut out = [None; 4];
+    let mut taken: Vec<(usize, usize)> = Vec::new();
+    for row in 0..4 {
+        let (Some(deck), Some(s)) = (needs[row], picked[row].map(usize::from)) else {
+            continue;
+        };
+        if s < HOT_CUES && !taken.contains(&(deck, s)) {
+            out[row] = Some(s);
+            taken.push((deck, s));
+        }
+    }
+    for row in 0..4 {
+        let (Some(deck), None) = (needs[row], out[row]) else {
+            continue;
+        };
+        out[row] = (0..HOT_CUES).find(|&s| !set(deck, s) && !taken.contains(&(deck, s)));
+        if let Some(s) = out[row] {
+            taken.push((deck, s));
+        }
+    }
+    out
+}
+
+/// The decks the DJ chose (playing, incoming), while both have a track.
+fn chosen_decks(
+    pref: Option<[u8; 2]>,
+    has: impl Fn(usize) -> bool,
+) -> Option<(Option<usize>, usize)> {
+    pref.map(|[p, i]| (p as usize, i as usize))
+        .filter(|&(p, i)| p != i && p < DECKS && i < DECKS && has(p) && has(i))
+        .map(|(p, i)| (Some(p), i))
+}
+
+/// Look after the window of its own: put it where it was last time, keep it
+/// as tall as its content, and say where it is now to remember (its corner
+/// in screen pixels, its width in points).
+fn own_window_upkeep(ctx: &egui::Context, st: &mut DropMatchUi) -> Option<([i32; 2], f32)> {
+    let (inner, outer, monitor, minimized) = ctx.input(|i| {
+        let v = i.viewport();
+        (v.inner_rect, v.outer_rect, v.monitor_size, v.minimized)
+    });
+    let content_h = st.content_h;
+    let own = st.own.as_mut()?;
+    let (inner, outer) = (inner?, outer?);
+    if minimized == Some(true) {
+        return None;
+    }
+    let ppp = ctx.pixels_per_point();
+    let px = [
+        (outer.left() * ppp).round() as i32,
+        (outer.top() * ppp).round() as i32,
+    ];
+    // Windows keeps a minimised window far off every screen.
+    if px[0] <= -30000 || px[1] <= -30000 {
+        return None;
+    }
+    if let Some(want) = own.want_px.take() {
+        if (want[0] - px[0]).abs() > 2 || (want[1] - px[1]).abs() > 2 {
+            let at = pos2(want[0] as f32 / ppp, want[1] as f32 / ppp);
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(at));
+            return None;
+        }
+    }
+    // As tall as its content, up to the screen it's on. Asked for only when
+    // the content's height changes, so the DJ's own resizing isn't fought.
+    let room = monitor.map_or(f32::INFINITY, |m| m.y - 80.0);
+    let want_h = (content_h + 2.0 * OWN_MARGIN).min(room).max(160.0);
+    if (own.fit_h - want_h).abs() > 0.5 {
+        own.fit_h = want_h;
+        if (inner.height() - want_h).abs() > 0.5 {
+            let size = vec2(inner.width(), want_h);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        }
+    }
+    if !own.logged {
+        own.logged = true;
+        // (Debug: in tandem.log, not in the status bar.)
+        log::debug!(
+            "Drop Matcher in its own window, {:.0} points wide, at ({}, {}) on the screen",
+            inner.width(),
+            px[0],
+            px[1]
+        );
+    }
+    Some((px, inner.width()))
+}
+
+/// Where to ask for a new window whose corner was at `px` (screen pixels).
+/// None if no screen shows that spot any more (a monitor unplugged): the
+/// window then opens wherever Windows puts it.
+fn on_screen(ctx: &egui::Context, px: [i32; 2]) -> Option<egui::Pos2> {
+    // egui takes a position in points of the screen the window lands on.
+    let ppp = ctx.zoom_factor() * screen_scale_at(px)?;
+    Some(pos2(px[0] as f32 / ppp, px[1] as f32 / ppp))
+}
+
+/// The scaling of the screen showing the title bar of a window whose corner
+/// is at `px`, if any screen does.
+#[cfg(windows)]
+fn screen_scale_at(px: [i32; 2]) -> Option<f32> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    // A spot on the title bar: what a hand needs to drag the window back.
+    let pt = POINT {
+        x: px[0].saturating_add(80),
+        y: px[1].saturating_add(16),
+    };
+    // SAFETY: Win32 calls that take values and write to the two locals.
+    unsafe {
+        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONULL);
+        if monitor as usize == 0 {
+            return None;
+        }
+        let (mut x, mut y) = (96u32, 96u32);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) != 0 || x == 0 {
+            x = 96;
+        }
+        Some(x as f32 / 96.0)
+    }
+}
+
+#[cfg(not(windows))]
+fn screen_scale_at(_px: [i32; 2]) -> Option<f32> {
+    None
 }
 
 // ---------------------------------------------------------------- pieces
@@ -1049,7 +1385,7 @@ fn disabled_row(ui: &mut egui::Ui, text: &str) {
 fn slot_picker(ui: &mut egui::Ui, st: &mut DropMatchUi, view: &SessionView, row: usize, m: &Mark) {
     let cues = view.decks[m.deck].state.hot_cues;
     let r = pad(ui, m.slot, true, true).on_hover_text(format!(
-        "The hot cue to use on {}: click to pick another",
+        "The hot cue to use on {}: click to pick another. Tandem remembers your pick.",
         letter(m.deck)
     ));
     let id = ui.make_persistent_id(("dm-slot", row));
@@ -1092,11 +1428,18 @@ fn slot_picker(ui: &mut egui::Ui, st: &mut DropMatchUi, view: &SessionView, row:
                         None => "Empty".to_string(),
                     };
                     if ui.add(b).on_hover_text(tip).clicked() {
-                        st.slots[row] = Some(s as u8);
+                        st.pick_slot(row, Some(s as u8));
                         ui.memory_mut(|mm| mm.close_popup());
                     }
                 }
             });
+            let first = ui
+                .selectable_label(st.slots[row].is_none(), "The first empty one")
+                .on_hover_text("No fixed hot cue: whichever is the first empty one on the track.");
+            if first.clicked() {
+                st.pick_slot(row, None);
+                ui.memory_mut(|mm| mm.close_popup());
+            }
         },
     );
 }
@@ -1218,10 +1561,12 @@ fn meet_row(
     });
 }
 
-/// **Close** and **Place hot cues**: (close clicked, place clicked).
-fn footer(ui: &mut egui::Ui, can_place: bool) -> (bool, bool) {
+/// **Close** and **Place hot cues**, and on the left the button that gives
+/// the Drop Matcher a window of its own (`own`: it has one, and the button
+/// brings it back): (close, place, that button).
+fn footer(ui: &mut egui::Ui, can_place: bool, own: bool) -> (bool, bool, bool) {
     ui.add_space(10.0);
-    let mut out = (false, false);
+    let mut out = (false, false, false);
     // A fixed height: a right-to-left layout would take all the height
     // there is, and the window would never shrink.
     let size = vec2(ui.available_width(), 28.0);
@@ -1242,6 +1587,23 @@ fn footer(ui: &mut egui::Ui, can_place: bool) -> (bool, bool) {
         out.0 = ui
             .add(egui::Button::new("Close").min_size(vec2(0.0, 26.0)))
             .clicked();
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let (text, tip) = if own {
+                (
+                    "Back into Tandem",
+                    "Put the Drop Matcher back inside Tandem's window.",
+                )
+            } else {
+                (
+                    "Own window",
+                    "Give the Drop Matcher a window of its own, to put beside Tandem or on another screen. Tandem remembers where you leave it.",
+                )
+            };
+            out.2 = ui
+                .add(egui::Button::new(RichText::new(text).small()).min_size(vec2(0.0, 22.0)))
+                .on_hover_text(tip)
+                .clicked();
+        });
     });
     out
 }
@@ -1445,4 +1807,160 @@ pub(crate) fn paint_flag(p: &egui::Painter, x: f32, top: f32, other: usize, size
     let r = Rect::from_min_size(pos2(x + 1.0, top), g.size() + vec2(6.0, 0.0));
     p.rect_filled(r, 2.0, DECK_COLORS[other]);
     p.galley(pos2(r.left() + 3.0, r.top()), g, Color32::from_gray(17));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_opens_as_it_was_left() {
+        let prefs = DropMatchPrefs {
+            decks: Some([1, 0]),
+            slots: [Some(7), Some(6), None, None],
+            marks: [true, false, true, false, false],
+            lead: Lead::Bars(32),
+            own_window: true,
+            window_px: Some([2600, 90]),
+            window_w: Some(700.0),
+        };
+        let st = DropMatchUi::new(&prefs);
+        assert_eq!(st.pref_decks, Some([1, 0]));
+        assert_eq!(st.slots, prefs.slots);
+        assert_eq!(st.marks, prefs.marks);
+        assert_eq!(st.lead, Lead::Bars(32));
+        // Nothing touched: nothing to save, and the window's place is kept.
+        let mut saved = prefs;
+        assert!(!st.remember(&mut saved));
+        assert_eq!(saved, prefs);
+    }
+
+    #[test]
+    fn what_the_dj_sets_is_remembered() {
+        let mut prefs = DropMatchPrefs {
+            own_window: true,
+            window_px: Some([10, 20]),
+            ..DropMatchPrefs::default()
+        };
+        let mut st = DropMatchUi::new(&prefs);
+        st.marks[PARK] = false;
+        st.marks[2] = true;
+        st.lead = Lead::Bars(16);
+        st.pick_slot(START_PLAYING, Some(7));
+        st.pick_slot(START_INCOMING, Some(6));
+        assert!(st.remember(&mut prefs));
+        assert_eq!(prefs.marks, [true, true, true, false, false]);
+        assert_eq!(prefs.lead, Lead::Bars(16));
+        assert_eq!(prefs.slots, [Some(7), Some(6), None, None]);
+        // The window's own business stays as it was.
+        assert!(prefs.own_window);
+        assert_eq!(prefs.window_px, Some([10, 20]));
+        assert!(!st.remember(&mut prefs));
+        // Next time it opens the same way.
+        let again = DropMatchUi::new(&prefs);
+        assert_eq!(
+            (again.slots, again.marks, again.lead),
+            (st.slots, st.marks, st.lead)
+        );
+    }
+
+    #[test]
+    fn swapping_and_picking_decks_is_remembered_and_slots_stay_with_the_role() {
+        let mut st = DropMatchUi {
+            playing: Some(0),
+            incoming: Some(1),
+            ..DropMatchUi::default()
+        };
+        st.pick_slot(START_PLAYING, Some(7));
+        // The window's own pick isn't a choice of the DJ's.
+        assert_eq!(st.pref_decks, None);
+        st.swap();
+        assert_eq!((st.playing, st.incoming), (Some(1), Some(0)));
+        assert_eq!(st.pref_decks, Some([1, 0]));
+        // Hot cue 8 is still the start on the playing deck, now B.
+        assert_eq!(st.slots[START_PLAYING], Some(7));
+        st.pick(true, 3);
+        assert_eq!(st.pref_decks, Some([1, 3]));
+        // Picking the deck the other role has swaps them.
+        st.pick(false, 3);
+        assert_eq!(st.pref_decks, Some([3, 1]));
+        let mut prefs = DropMatchPrefs::default();
+        assert!(st.remember(&mut prefs));
+        assert_eq!(prefs.decks, Some([3, 1]));
+    }
+
+    #[test]
+    fn chosen_decks_are_used_while_both_have_a_track() {
+        let all = |_: usize| true;
+        assert_eq!(chosen_decks(Some([2, 3]), all), Some((Some(2), 3)));
+        assert_eq!(chosen_decks(None, all), None);
+        // Deck D is empty: the window picks for itself.
+        assert_eq!(chosen_decks(Some([2, 3]), |d| d != 3), None);
+        // Nonsense from a settings file.
+        assert_eq!(chosen_decks(Some([1, 1]), all), None);
+        assert_eq!(chosen_decks(Some([0, 9]), all), None);
+    }
+
+    #[test]
+    fn two_marks_on_one_deck_never_share_a_picked_slot() {
+        let mut st = DropMatchUi::default();
+        st.pick_slot(START_PLAYING, Some(4));
+        st.pick_slot(MEET_PLAYING, Some(4));
+        assert_eq!(st.slots[START_PLAYING], None);
+        assert_eq!(st.slots[MEET_PLAYING], Some(4));
+        // The incoming deck's rows are another deck: the same number is fine.
+        st.pick_slot(START_INCOMING, Some(4));
+        assert_eq!(st.slots[MEET_PLAYING], Some(4));
+        // Back to the first empty one.
+        st.pick_slot(MEET_PLAYING, None);
+        assert_eq!(st.slots[MEET_PLAYING], None);
+    }
+
+    #[test]
+    fn picked_slots_come_before_the_first_empty_ones() {
+        // Deck 0 has hot cues 1 and 2 set, deck 1 has none.
+        let set = |deck: usize, s: usize| deck == 0 && s < 2;
+        let rows = [Some(0), Some(1), Some(0), Some(1)];
+        // Nothing picked: the first empty slots, a different one per row
+        // on the same deck.
+        assert_eq!(
+            assign_slots(&[None; 4], &rows, set),
+            [Some(2), Some(0), Some(3), Some(1)]
+        );
+        // The start on the playing deck left to the first empty slot, the
+        // meeting point there picked as hot cue 3: the start goes round it.
+        assert_eq!(
+            assign_slots(&[None, None, Some(2), None], &rows, set),
+            [Some(3), Some(0), Some(2), Some(1)]
+        );
+        // A picked slot is used even when it's set (the row says it
+        // replaces that hot cue).
+        assert_eq!(
+            assign_slots(&[Some(0), Some(7), None, None], &rows, set),
+            [Some(0), Some(7), Some(2), Some(0)]
+        );
+        // A row with a hot cue already there needs no slot and takes none.
+        assert_eq!(
+            assign_slots(
+                &[Some(5), None, None, None],
+                &[None, Some(1), Some(0), None],
+                set
+            ),
+            [None, Some(0), Some(2), None]
+        );
+        // Every slot set and none picked: nothing, until the DJ picks one.
+        assert_eq!(
+            assign_slots(&[None; 4], &[Some(0), None, None, None], |_, _| true),
+            [None; 4]
+        );
+        // A slot that doesn't exist is ignored.
+        assert_eq!(
+            assign_slots(
+                &[Some(99), None, None, None],
+                &[Some(1), None, None, None],
+                set
+            ),
+            [Some(0), None, None, None]
+        );
+    }
 }

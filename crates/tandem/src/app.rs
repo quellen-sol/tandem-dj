@@ -1719,9 +1719,14 @@ impl TandemApp {
             if let Some(g) = view.decks[0].state.grid {
                 self.dev.drop_match = None;
                 let a = (g.beat_at(60.0) / 4.0).round() * 4.0 + 128.0;
+                // "own": in a window of its own.
+                if how == "own" {
+                    self.settings.drop_match.own_window = true;
+                }
                 let mut ui = crate::ui_drop_match::DropMatchUi::dev(
                     [a, 128.0],
                     tandem_core::drop_match::Lead::Bars(16),
+                    &self.settings.drop_match,
                 );
                 ui.dev_place = how == "place";
                 self.ui.drop_match = Some(ui);
