@@ -261,18 +261,17 @@ impl TandemApp {
         egui::Window::new("Drop Matcher")
             .open(&mut open)
             .collapsible(false)
-            .resizable(false)
+            // Exactly as tall as last frame's content, up to the screen, so
+            // it shrinks too (one track after two); a short screen scrolls.
+            .fixed_size(vec2(CONTENT_W, st.content_h.clamp(40.0, max_h)))
             .default_pos(pos2(
                 ctx.screen_rect().center().x - CONTENT_W / 2.0 - 8.0,
                 ctx.screen_rect().top() + 44.0,
             ))
             .show(ctx, |ui| {
                 ui.set_width(CONTENT_W);
-                // As tall as last frame's content, so the window grows with
-                // it, up to the screen; a short screen scrolls the rest.
                 let h = egui::ScrollArea::vertical()
                     .max_height(max_h)
-                    .min_scrolled_height(st.content_h.min(max_h))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.set_width(CONTENT_W);
@@ -724,25 +723,41 @@ fn chip(ui: &mut egui::Ui, d: usize, clickable: bool) -> egui::Response {
     } else {
         Sense::hover()
     };
-    let (rect, r) = ui.allocate_exact_size(vec2(22.0, 18.0), sense);
+    // A picker is wider, with a small arrow drawn after the letter (the
+    // font has no ▾).
+    let w = if clickable { 32.0 } else { 22.0 };
+    let (rect, r) = ui.allocate_exact_size(vec2(w, 18.0), sense);
     let fill = if clickable && r.hovered() {
         DECK_COLORS[d].gamma_multiply(1.2)
     } else {
         DECK_COLORS[d]
     };
+    let ink = Color32::from_gray(17);
     ui.painter().rect_filled(rect, 3.0, fill);
-    let text = if clickable {
-        format!("{}▾", letter(d))
+    let at = if clickable {
+        pos2(rect.left() + 11.0, rect.center().y)
     } else {
-        letter(d).to_string()
+        rect.center()
     };
     ui.painter().text(
-        rect.center(),
+        at,
         Align2::CENTER_CENTER,
-        text,
+        letter(d),
         FontId::proportional(13.0),
-        Color32::from_gray(17),
+        ink,
     );
+    if clickable {
+        let c = pos2(rect.right() - 9.0, rect.center().y + 1.0);
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                c + vec2(-4.0, -2.5),
+                c + vec2(4.0, -2.5),
+                c + vec2(0.0, 2.5),
+            ],
+            ink,
+            Stroke::NONE,
+        ));
+    }
     r
 }
 
@@ -1207,7 +1222,10 @@ fn meet_row(
 fn footer(ui: &mut egui::Ui, can_place: bool) -> (bool, bool) {
     ui.add_space(10.0);
     let mut out = (false, false);
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    // A fixed height: a right-to-left layout would take all the height
+    // there is, and the window would never shrink.
+    let size = vec2(ui.available_width(), 28.0);
+    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
         let place = egui::Button::new(
             RichText::new("Place hot cues")
                 .strong()
@@ -1241,7 +1259,10 @@ fn strip(ui: &mut egui::Ui, st: &DropMatchUi, view: &SessionView, plan: Option<&
     let Some(inc) = st.incoming else { return };
     let lanes: Vec<usize> = st.playing.into_iter().chain([inc]).collect();
     let two = lanes.len() == 2;
-    let h = CAPTION_H * 2.0 + LANE_H * lanes.len() as f32 + LANE_GAP + 4.0;
+    // With one lane, the lead-in goes under it, above the start's caption.
+    let under = if two { 4.0 } else { 24.0 };
+    let h =
+        CAPTION_H * 2.0 + LANE_H * lanes.len() as f32 + under + if two { LANE_GAP } else { 0.0 };
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     let p = ui.painter_at(rect.expand(2.0));
     // The playing deck's beats are the scale; the incoming deck's beat x
@@ -1322,7 +1343,7 @@ fn strip(ui: &mut egui::Ui, st: &DropMatchUi, view: &SessionView, plan: Option<&
         }
     }
     let top = lane_top(0) - 4.0;
-    let bottom = lane_top(lanes.len() - 1) + LANE_H + 4.0;
+    let bottom = lane_top(lanes.len() - 1) + LANE_H + under;
     let xm = x_of(a_m);
     let font = FontId::monospace(11.0);
     let cap = FontId::proportional(10.5);
@@ -1389,7 +1410,7 @@ fn strip(ui: &mut egui::Ui, st: &DropMatchUi, view: &SessionView, plan: Option<&
         let y = if two {
             lane_top(0) + LANE_H + LANE_GAP / 2.0
         } else {
-            lane_top(0) + LANE_H + 12.0
+            lane_top(0) + LANE_H + 12.0 - 1.0
         };
         let grey = Color32::from_gray(140);
         p.line_segment([pos2(xs, y), pos2(xm, y)], Stroke::new(1.0_f32, grey));
