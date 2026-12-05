@@ -6,13 +6,14 @@
 //!
 //! Beatgrids a DJ has edited are kept separately (`beatgrids.json`), keyed by
 //! content hash, so they're never overwritten by analysis and follow the
-//! track wherever it's loaded from. Crates the DJ makes in Tandem are kept
-//! in `crates.json` beside them.
+//! track wherever it's loaded from. Hot cues are kept the same way
+//! (`hotcues.json`), so a track comes back with its hot cues. Crates the DJ
+//! makes in Tandem are kept in `crates.json` beside them.
 
 use crate::analysis::{self, BeatGrid};
 use crate::audio::TrackAudio;
 use crate::config::{LibrarySort, SortColumn};
-use crate::model::TrackId;
+use crate::model::{TrackId, HOT_CUES};
 use crate::protocol::TrackInfo;
 use crate::serato::{self, SeratoCrate};
 use parking_lot::Mutex;
@@ -321,6 +322,11 @@ pub struct Library {
     user_grids: HashMap<TrackId, BeatGrid>,
     grids_path: PathBuf,
     grids_dirty: bool,
+    /// Every track's hot cues, as last set on a deck in this booth, by
+    /// content hash.
+    hot_cues: HashMap<TrackId, HotCues>,
+    cues_path: PathBuf,
+    cues_dirty: bool,
     /// The DJ's own crates, in the order they were made.
     pub my_crates: Vec<MyCrate>,
     crates_path: PathBuf,
@@ -380,6 +386,14 @@ impl Library {
             }),
             Err(_) => HashMap::new(),
         };
+        let cues_path = cache_path.with_file_name("hotcues.json");
+        let hot_cues = match std::fs::read(&cues_path) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+                log::error!("Couldn't read {}: {e}", cues_path.display());
+                HashMap::new()
+            }),
+            Err(_) => HashMap::new(),
+        };
         let crates_path = cache_path.with_file_name("crates.json");
         let my_crates = match std::fs::read(&crates_path) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
@@ -402,6 +416,9 @@ impl Library {
             user_grids,
             grids_path,
             grids_dirty: false,
+            hot_cues,
+            cues_path,
+            cues_dirty: false,
             my_crates,
             crates_path,
             resyncing: None,
@@ -477,6 +494,24 @@ impl Library {
         }
     }
 
+    /// Write saved hot cues to disk, if any changed.
+    pub fn save_hot_cues(&mut self) {
+        if !self.cues_dirty {
+            return;
+        }
+        self.cues_dirty = false;
+        let res = serde_json::to_vec(&self.hot_cues)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| {
+                let tmp = self.cues_path.with_extension("tmp");
+                std::fs::write(&tmp, bytes)?;
+                std::fs::rename(&tmp, &self.cues_path)
+            });
+        if let Err(e) = res {
+            log::error!("Couldn't save hot cues: {e}");
+        }
+    }
+
     /// The grid a track shows: the DJ's edit if there is one, else analysis.
     fn shown_grid(&self, e: &CacheEntry) -> Option<BeatGrid> {
         e.id.and_then(|id| self.user_grids.get(&id).copied())
@@ -489,6 +524,7 @@ impl Library {
 
     pub fn save_cache(&mut self) {
         self.save_grids();
+        self.save_hot_cues();
         if !self.cache_dirty {
             return;
         }
@@ -1001,6 +1037,26 @@ pub fn cached_grid(lib: &Arc<Mutex<Library>>, path: &Path) -> Option<BeatGrid> {
 /// The DJ's edited beatgrid for a track, if any.
 pub fn user_grid(lib: &Arc<Mutex<Library>>, id: TrackId) -> Option<BeatGrid> {
     lib.lock().user_grids.get(&id).copied()
+}
+
+/// A deck's eight hot cues.
+pub type HotCues = [Option<f64>; HOT_CUES];
+
+/// The hot cues this booth saved for a track, if any.
+pub fn saved_hot_cues(lib: &Arc<Mutex<Library>>, id: TrackId) -> Option<HotCues> {
+    lib.lock().hot_cues.get(&id).copied()
+}
+
+/// Remember a track's hot cues, as a deck now has them: all of them, so a
+/// cleared one goes too. With none set, the track's entry goes.
+pub fn save_hot_cues(lib: &Arc<Mutex<Library>>, id: TrackId, cues: HotCues) {
+    let mut l = lib.lock();
+    let changed = if cues.iter().all(|c| c.is_none()) {
+        l.hot_cues.remove(&id).is_some()
+    } else {
+        l.hot_cues.insert(id, cues) != Some(cues)
+    };
+    l.cues_dirty |= changed;
 }
 
 /// Remember a beatgrid a DJ set for a track: kept if `grid` is an edit,

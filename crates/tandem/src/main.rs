@@ -10,6 +10,7 @@ mod ui_broadcaster;
 mod ui_deck_check;
 mod ui_decks;
 mod ui_dialogs;
+mod ui_drop_match;
 mod ui_jog_check;
 mod ui_library;
 mod ui_meters;
@@ -77,6 +78,14 @@ fn main() {
         drag: arg_after("--dev-drag").and_then(|p| parse_drag(&p.to_string_lossy())),
         jog_check: arg_after("--dev-jog-check").map(|p| p.to_string_lossy().to_string()),
         crate_demo: args.iter().any(|a| a == "--dev-crate"),
+        drop_match: arg_after("--dev-drop-match")
+            .map(|p| p.to_string_lossy().to_string())
+            .filter(|p| !p.starts_with("--"))
+            .or_else(|| {
+                args.iter()
+                    .any(|a| a == "--dev-drop-match")
+                    .then(String::new)
+            }),
         crate_step: 0,
         fitted: false,
         shared: false,

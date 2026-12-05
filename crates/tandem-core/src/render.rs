@@ -1302,6 +1302,7 @@ mod tests {
                 cue: 0.0,
                 grid: None,
                 key: -1,
+                hot_cues: None,
             },
         );
         at(&mut tl, 0, Action::Play { deck: 0 });
@@ -1345,6 +1346,7 @@ mod tests {
                 cue: 0.0,
                 grid: None,
                 key: -1,
+                hot_cues: None,
             },
             Action::Play { deck: 0 },
             Action::Volume { deck: 0, v: 0.0 },
@@ -1442,6 +1444,7 @@ mod tests {
                 cue: 0.0,
                 grid: None,
                 key: -1,
+                hot_cues: None,
             },
             Action::CrossfaderCurve { curve },
             Action::Crossfader { v: x },
@@ -1540,6 +1543,7 @@ mod tests {
                 cue: 0.0,
                 grid: None,
                 key: -1,
+                hot_cues: None,
             },
         });
         tl.insert(Event {
@@ -1584,6 +1588,7 @@ mod tests {
                         cue: 0.0,
                         grid: None,
                         key: -1,
+                        hot_cues: None,
                     },
                 ),
                 (
@@ -1685,6 +1690,7 @@ mod tests {
                 cue: 0.0,
                 grid: crate::grid::BeatGrid::new(0.0, 120.0).map(Box::new),
                 key: -1,
+                hot_cues: None,
             },
         });
         tl.insert(Event {
@@ -1776,6 +1782,7 @@ mod tests {
                 cue: 0.0,
                 grid: crate::grid::BeatGrid::new(0.0, 120.0).map(Box::new),
                 key: -1,
+                hot_cues: None,
             },
         );
         at(0, Action::Play { deck: 0 });
@@ -1876,6 +1883,7 @@ mod tests {
                 cue: 0.0,
                 grid: None,
                 key: -1,
+                hot_cues: None,
             },
         });
         tl.insert(Event {
@@ -1938,6 +1946,7 @@ mod tests {
                 cue: 0.0,
                 grid: None,
                 key: -1,
+                hot_cues: None,
             },
         );
         push(&mut tl, 0, Action::Seek { deck: 0, pos: 5.0 });
@@ -2007,6 +2016,7 @@ mod tests {
                 cue: 0.0,
                 grid: None,
                 key: -1,
+                hot_cues: None,
             },
         );
         push(&mut tl, 0, Action::Seek { deck: 0, pos: 6.0 });
@@ -2097,6 +2107,7 @@ mod tests {
                 cue: 0.0,
                 grid: None,
                 key: -1,
+                hot_cues: None,
             },
         );
         go(&mut tl, -1_000_000, Action::Crossfader { v: 0.0 });
@@ -2202,6 +2213,7 @@ mod tests {
                     cue: 0.0,
                     grid: None,
                     key: -1,
+                    hot_cues: None,
                 },
                 Action::Crossfader { v: 0.0 },
                 Action::KeyLock {
@@ -2372,6 +2384,7 @@ mod tests {
                 cue: 0.0,
                 grid: crate::grid::BeatGrid::new(0.0, 120.0).map(Box::new),
                 key: -1,
+                hot_cues: None,
             },
         );
         go(&mut tl, -1_000_000, Action::Crossfader { v: 0.0 });

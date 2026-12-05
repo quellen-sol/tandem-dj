@@ -765,6 +765,55 @@ On the DDJ-FLX6, on your own:
 
 In a room with two DJs: does every SYNC and MASTER light match in both booths after steps 1, 3 and 5?
 
+## Round 18 (v0.18): the Drop Matcher
+
+Asked for while planning mixes: make two moments of two tracks (two drops, say) play at exactly the same time. The look was agreed from a working sketch.
+
+- **The Drop Matcher** (**Drop match** in the top bar, **Drop** on a small window; not for broadcasters): a window that stays open beside the decks, so you can scrub a deck to a drop and take its playhead.
+  - **The two decks:** playing (the master, else a deck that's playing) and coming in (across the crossfader first), with **↔ Swap**, and with more than two tracks loaded, the letters pick any deck with a track. The incoming deck shows its BPM and what it becomes synced (*128.00 → 126.00 BPM*).
+  - **The strip:** both overviews on one scale in beats, the incoming one shifted so the moments meet on a white line, the green start line, bar.beat tags on both lines in each lane, the lead-in between the lanes, and the incoming track dimmed before its start.
+  - **The moments:** **« ‹ › »** (4 bars, 1 bar, right-click 1 beat), the deck's hot cues, CUE or the playhead, always on a beat.
+  - **The lead-in:** from the incoming deck's CUE, or 8, 16, 32 or 64 bars of the playing track. The same number of beats on both decks, each counted on its own grid (tempo sections included), and in half or double time where SYNC would pair them so.
+  - **The answer:** *Press PLAY on B when A reaches 65.1*, how far into A, the lead-in in bars and time at A's tempo, and where B starts; in amber, why it's shorter than asked (a track hasn't that much before its moment) or that A is already past the start.
+  - **Mark it:** hot cues on A where to start B, on B where it starts, and where they meet (off by default), each on the first empty slot or one you pick (which replaces it), and parking B at its start. **Place hot cues** sends them, says so in the status bar, and leaves the window open. The start hot cue on A gets a **▶ B** flag on A's waveforms, on this screen only.
+  - With one track loaded, it says when to start that one.
+  - **It remembers what you set,** in your settings: the two decks once you've swapped or picked (used whenever both have a track), the lead-in, the tick boxes, and the hot cue picked for each mark, which goes with the mark and not the deck, in use or not. **The first empty one** in the picker goes back to that.
+  - **Own window** gives it a window of its own, for beside Tandem or another screen, as wide as you make it and as tall as its content; **Back into Tandem** puts it back. Tandem remembers which, where and how wide; a place no screen shows any more isn't used, and right-clicking **Drop match** brings it back inside.
+- **Hot cues are saved with the track,** in each booth's `hotcues.json`, by content hash: whenever a deck's hot cues change, whoever changed them, the booth saves them for its track, and they come back on the next load. A booth's saved hot cues go to the whole room with its load. Another DJ's arriving with their load aren't saved until a hot cue on that deck changes. Ejecting and loading another track still take them off the deck.
+- **SetHotCue,** a new room action: a hot cue at a given position, replacing the slot, without jumping.
+- `--dev-drop-match [place|own]` opens it in the demo for screenshots (`own`: in its own window).
+- Protocol version 21: v0.18 can't share a room with v0.17.1 or earlier, so everyone in the room, broadcasters included, needs v0.18.
+
+Nothing has been tried in a real room or on a controller: it's been checked with the unit tests and in the demo on one PC (the window at 1440 × 930 and 1024 × 520, placing hot cues, the flag; its own window opening, fitting its content, and coming back at a saved place and width with saved picks). Two screens with different scaling haven't been tried.
+
+### Test plan for the Drop Matcher
+
+On your own, with two tracks with beatgrids on A and B:
+
+1. Open **Drop match**. Is A playing and B coming in (or the master and its partner)? Do both moments show the playheads, on a beat?
+2. Scrub B to its drop with the overview while the window is open, then click **playhead** on B's row: does the moment follow? Step it with **‹ ›**, **« »** and right-click **‹ ›**: one bar, four bars, one beat?
+3. Pick A's drop from one of its hot cues. Does the strip put both drops on the white line, and does the green line move as you pick 8, 16, 32 and 64 bars?
+4. Read *Press PLAY on B when A reaches …*. Place the hot cues with parking ticked. Start A from well before; press PLAY on B on the beat when A reaches the hot cue with the **▶ B** flag. Do the two drops land together? Try it with B synced and with B beat-matched by hand.
+5. A track at 87 and one at 174 BPM (or 64 and 128): does it say "counted in half time", and do the drops still land together?
+6. A track with a tempo change (a grid with two markers) as B, the drop after the change: do they land together?
+7. Pick a moment near B's start with 32 bars: does it shorten and say why in amber? Near A's start: *Press PLAY on both together*?
+8. **from its CUE** with B's CUE after its moment: does it say there's no lead-in?
+9. Pick a hot cue slot that's in use: does the row say what it replaces, and does placing replace it? With all eight set, is nothing picked until you pick one?
+10. After placing: do the rows say "already at", and is **Place hot cues** greyed?
+11. Eject B or load another track while the window is open: does it pick the decks again without trouble? Does the flag go?
+12. Load a track, set hot cues, load another, then the first again: are its hot cues back? Close Tandem and open it again: still?
+13. On a controller: do the pad lights show the placed hot cues?
+14. Open it on a window of 1024 × 520: does the top bar still fit, and does the window scroll?
+15. Swap the decks, pick 32 bars, untick parking and pick hot cue 8 for "start B here". Close the window and open it again, then close Tandem and open it again: is everything as you left it? Load another track on one of the two decks: are they still the two decks? Swap: is hot cue 8 now the start on the other deck? Pick **The first empty one**: is it back to the first empty hot cue?
+16. Click **Own window** and drag it to another screen. Do the decks still work while it's open, and does it grow and shrink with its content? Close it and open **Drop match** again: same place, same width? Close Tandem and open it again: still? Click **Back into Tandem**: is it back inside?
+17. With it on a second screen, close Tandem, unplug that screen and open **Drop match**: does the window open on the screen you have? Right-click **Drop match**: does it come back into Tandem's window?
+
+In a room with two DJs:
+
+18. Place hot cues in one booth: does the other see them on its decks (but no flag)?
+19. Load a track with saved hot cues: does the other booth get them? Does the broadcast stream (and broadcast view) behave as before, with no window or flag?
+20. In the other booth, load the same track from its own library: does it bring that booth's hot cues? Change one there: are they saved in that booth, and not in the first until it changes one too?
+
 ## Next candidates
 
 Rough priority order:

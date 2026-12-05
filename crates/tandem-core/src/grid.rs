@@ -192,6 +192,33 @@ impl BeatGrid {
         (self.bar_start(i) * BEATS_PER_BAR) as f64 + (pos - m.pos) / m.beat_len()
     }
 
+    /// The position `beats` beats since the first marker: the inverse of
+    /// [`BeatGrid::beat_at`], across tempo sections (negative counts go
+    /// back before the first marker at its tempo). A count that falls in
+    /// the made-up end of a section's short last bar (each section starts
+    /// on a whole bar) lands on the next marker.
+    pub fn pos_at_beat(&self, beats: f64) -> f64 {
+        let n = self.len as usize;
+        let mut i = 0;
+        let mut start = 0;
+        for k in 1..n {
+            let next = start
+                + (self.beats_in_section(k - 1) + BEATS_PER_BAR - 1) / BEATS_PER_BAR
+                    * BEATS_PER_BAR;
+            if (next as f64) > beats {
+                break;
+            }
+            i = k;
+            start = next;
+        }
+        let m = self.markers[i];
+        let pos = m.pos + (beats - start as f64) * m.beat_len();
+        match self.markers().get(i + 1) {
+            Some(next) => pos.min(next.pos),
+            None => pos,
+        }
+    }
+
     /// Position within the beat (0..1) at `pos`, counting beats `mult` times
     /// as fast (0.5 = half time).
     pub fn phase(&self, pos: f64, mult: f64) -> f64 {
@@ -593,6 +620,35 @@ mod tests {
         let old: BeatGrid = serde_json::from_str(r#"{"bpm":124.0,"first_beat":0.137}"#).unwrap();
         assert_eq!(old, BeatGrid::new(0.137, 124.0).unwrap());
         assert!(serde_json::from_str::<BeatGrid>(r#"{"bpm":0.0,"first_beat":0.1}"#).is_err());
+    }
+
+    #[test]
+    fn position_at_a_beat_count_undoes_beat_at() {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        // 120 BPM from 10 s: beat 0 at 10 s, beat 8 at 14 s, beat -4 at 8 s.
+        let g = BeatGrid::new(10.0, 120.0).unwrap();
+        assert!(close(g.pos_at_beat(0.0), 10.0));
+        assert!(close(g.pos_at_beat(8.0), 14.0));
+        assert!(close(g.pos_at_beat(-4.0), 8.0));
+        assert!(close(g.pos_at_beat(2.5), 11.25));
+        // Two sections: 120 BPM for 61 beats (16 bars, the last one short),
+        // then 128 BPM from 30.25 s, which is beat 64.
+        let g = grid(&[(0.0, 120.0), (30.25, 128.0)]);
+        assert!(close(g.pos_at_beat(60.0), 30.0));
+        assert!(close(g.pos_at_beat(64.0), 30.25));
+        assert!(close(g.pos_at_beat(68.0), 30.25 + 4.0 * 60.0 / 128.0));
+        // The made-up beats of the short bar land on the marker.
+        assert!(close(g.pos_at_beat(62.0), 30.25));
+        for pos in [-3.0, 0.0, 7.3, 29.9, 30.25, 31.0, 200.0] {
+            assert!(close(g.pos_at_beat(g.beat_at(pos)), pos), "at {pos}");
+        }
+        // Three sections, the middle one at another tempo.
+        let g = grid(&[(1.0, 100.0), (49.0, 140.0), (100.0, 100.0)]);
+        for pos in [0.0, 1.0, 48.0, 49.0, 60.0, 99.5, 100.0, 180.0] {
+            let b = g.beat_at(pos);
+            assert!(close(g.pos_at_beat(b), pos), "at {pos}");
+            assert!(close(g.beat_at(g.pos_at_beat(b)), b), "beat {b}");
+        }
     }
 
     #[test]

@@ -7612,6 +7612,7 @@ mod tests {
                     cue: 0.0,
                     grid: crate::grid::BeatGrid::new(0.0, 120.0).map(Box::new),
                     key: -1,
+                    hot_cues: None,
                 },
             );
         }

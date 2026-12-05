@@ -1,6 +1,7 @@
 //! Settings and file locations.
 
-use crate::model::{XfCurve, DECKS};
+use crate::drop_match::{Lead, LEAD_BARS};
+use crate::model::{XfCurve, DECKS, HOT_CUES};
 use crate::protocol::DEFAULT_PORT;
 use crate::render::LocalParams;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -141,6 +142,73 @@ pub struct Settings {
     /// ½ bar, 2 bars … (on tracks with a beatgrid). Off: exactly at the
     /// playhead. Each DJ's own: the booth that presses decides.
     pub quantize_loops: bool,
+    /// What the Drop Matcher was last set to.
+    pub drop_match: DropMatchPrefs,
+}
+
+/// What the Drop Matcher remembers from one use to the next: this booth's
+/// own, like the rest of the settings.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DropMatchPrefs {
+    /// The decks the DJ last picked (or swapped): the one playing, then the
+    /// one coming in. None: the window picks them itself.
+    pub decks: Option<[u8; 2]>,
+    /// The hot cue slot picked for each mark: the start on the playing
+    /// deck, the start on the incoming deck, then where they meet on each.
+    /// None: the first empty slot.
+    pub slots: [Option<u8>; 4],
+    /// The tick boxes: the start on the playing deck, the start on the
+    /// incoming deck, where they meet, (unused), parking.
+    pub marks: [bool; 5],
+    pub lead: Lead,
+    /// The Drop Matcher is a window of its own, not one inside Tandem's.
+    pub own_window: bool,
+    /// Where that window's corner was last, in screen pixels.
+    pub window_px: Option<[i32; 2]>,
+    /// How wide it was, in points.
+    pub window_w: Option<f32>,
+}
+
+impl Default for DropMatchPrefs {
+    fn default() -> Self {
+        Self {
+            decks: None,
+            slots: [None; 4],
+            marks: [true, true, false, false, true],
+            lead: Lead::Cue,
+            own_window: false,
+            window_px: None,
+            window_w: None,
+        }
+    }
+}
+
+impl DropMatchPrefs {
+    /// The same, without anything a settings file edited by hand could
+    /// hold that the window can't use: a deck or slot that doesn't exist,
+    /// one deck in both roles, a lead-in that isn't offered.
+    pub fn clean(mut self) -> Self {
+        self.decks = self
+            .decks
+            .filter(|&[p, i]| p != i && (p as usize) < DECKS && (i as usize) < DECKS);
+        for s in &mut self.slots {
+            *s = s.filter(|&s| (s as usize) < HOT_CUES);
+        }
+        // Two marks on one deck can't share a slot: the later one gives way.
+        for (first, second) in [(0, 2), (1, 3)] {
+            if self.slots[first].is_some() && self.slots[first] == self.slots[second] {
+                self.slots[second] = None;
+            }
+        }
+        if let Lead::Bars(n) = self.lead {
+            if !LEAD_BARS.contains(&n) {
+                self.lead = Lead::Cue;
+            }
+        }
+        self.window_w = self.window_w.filter(|w| w.is_finite() && *w > 0.0);
+        self
+    }
 }
 
 impl Default for Settings {
@@ -163,6 +231,7 @@ impl Default for Settings {
             four_decks: false,
             fx_strip: true,
             quantize_loops: true,
+            drop_match: DropMatchPrefs::default(),
         }
     }
 }
@@ -502,5 +571,59 @@ mod tests {
             let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
             assert_eq!(back.frame_rate, f);
         }
+    }
+
+    #[test]
+    fn the_drop_matcher_remembers_its_choices() {
+        // A settings file from before the Drop Matcher: its defaults.
+        let old: Settings = serde_json::from_str(r#"{"name":"Alice"}"#).unwrap();
+        assert_eq!(old.drop_match, DropMatchPrefs::default());
+        assert_eq!(old.drop_match.marks, [true, true, false, false, true]);
+        // What the DJ picked comes back as it was.
+        let mut s = Settings::default();
+        s.drop_match = DropMatchPrefs {
+            decks: Some([1, 0]),
+            slots: [Some(7), Some(6), None, Some(0)],
+            marks: [true, false, true, false, false],
+            lead: Lead::Bars(32),
+            own_window: true,
+            window_px: Some([-1900, 140]),
+            window_w: Some(812.0),
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.drop_match, s.drop_match);
+        assert_eq!(back.drop_match.clean(), s.drop_match);
+        // Part of it written by an older build: the rest keeps its default.
+        let part: Settings =
+            serde_json::from_str(r#"{"drop_match":{"lead":{"Bars":16}}}"#).unwrap();
+        assert_eq!(part.drop_match.lead, Lead::Bars(16));
+        assert_eq!(part.drop_match.marks, DropMatchPrefs::default().marks);
+    }
+
+    #[test]
+    fn drop_matcher_choices_the_window_cant_use_are_dropped() {
+        let odd = DropMatchPrefs {
+            decks: Some([2, 2]),
+            slots: [Some(3), Some(200), Some(3), Some(5)],
+            lead: Lead::Bars(7),
+            window_w: Some(f32::NAN),
+            ..DropMatchPrefs::default()
+        }
+        .clean();
+        assert_eq!(odd.decks, None);
+        // No slot 201, and two marks on one deck don't share a slot.
+        assert_eq!(odd.slots, [Some(3), None, None, Some(5)]);
+        assert_eq!(odd.lead, Lead::Cue);
+        assert_eq!(odd.window_w, None);
+        assert_eq!(
+            DropMatchPrefs {
+                decks: Some([0, 9]),
+                ..DropMatchPrefs::default()
+            }
+            .clean()
+            .decks,
+            None
+        );
     }
 }

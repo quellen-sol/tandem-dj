@@ -1205,6 +1205,7 @@ mod tests {
             cue: 0.0,
             grid: None,
             key: -1,
+            hot_cues: None,
         }
     }
 
