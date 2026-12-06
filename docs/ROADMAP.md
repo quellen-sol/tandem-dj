@@ -765,7 +765,7 @@ On the DDJ-FLX6, on your own:
 
 In a room with two DJs: does every SYNC and MASTER light match in both booths after steps 1, 3 and 5?
 
-## Round 18 (v0.18): the Drop Matcher
+### v0.17.2
 
 Asked for while planning mixes: make two moments of two tracks (two drops, say) play at exactly the same time. The look was agreed from a working sketch.
 
@@ -782,11 +782,11 @@ Asked for while planning mixes: make two moments of two tracks (two drops, say) 
 - **Hot cues are saved with the track,** in each booth's `hotcues.json`, by content hash: whenever a deck's hot cues change, whoever changed them, the booth saves them for its track, and they come back on the next load. A booth's saved hot cues go to the whole room with its load. Another DJ's arriving with their load aren't saved until a hot cue on that deck changes. Ejecting and loading another track still take them off the deck.
 - **SetHotCue,** a new room action: a hot cue at a given position, replacing the slot, without jumping.
 - `--dev-drop-match [place|own]` opens it in the demo for screenshots (`own`: in its own window).
-- Protocol version 21: v0.18 can't share a room with v0.17.1 or earlier, so everyone in the room, broadcasters included, needs v0.18.
+- Protocol version 21: v0.17.2 can't share a room with v0.17.1 or earlier, so everyone in the room, broadcasters included, needs v0.17.2.
 
 Nothing has been tried in a real room or on a controller: it's been checked with the unit tests and in the demo on one PC (the window at 1440 × 930 and 1024 × 520, placing hot cues, the flag; its own window opening, fitting its content, and coming back at a saved place and width with saved picks). Two screens with different scaling haven't been tried.
 
-### Test plan for the Drop Matcher
+#### Test plan for the Drop Matcher
 
 On your own, with two tracks with beatgrids on A and B:
 
