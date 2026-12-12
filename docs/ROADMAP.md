@@ -890,6 +890,30 @@ Asked for by the owner ([#9](https://github.com/quellen-sol/tandem-dj/issues/9))
 7. Record, then close Tandem with the window's ✕: is the file there and complete? Record, then end `tandem.exe` in Task Manager: does the file play up to about then, and does the next start say it was saved?
 8. Record for a long set (an hour or more) with the CPU busy: any gaps or clicks?
 
+### v0.18.3
+
+Asked for by the owner: hot cues and beatgrid edits must save permanently. Since v0.17.2 they were saved, but some never were or didn't last:
+
+- **A file whose tags were rewritten** (Serato does that when it analyses a track or saves its cues) got a new content hash, so its hot cues and edited grid were left behind. Now, when a file at the same place changes but keeps its length, what was saved for it before goes with it (`was` in the library cache). The old entries stay, for any copy still as it was. Another song saved under the same name, of another length, gets nothing.
+- **What a partner's load brought** (their hot cues, their edited grid) wasn't saved by your booth, nor what a resync brought (joining a room, or the room remade after a cut). Now everything a deck shows is watched, however it got there: each hot cue that changes is saved, every one a load brings, and a grid when it's an edit. Only a reset forgets an edited grid; a partner's load without an edit leaves yours.
+- **A partner's change wiped your other hot cues.** When your partner loaded one of your tracks without your hot cues and then set one, your booth saved the deck's set as it was, losing the ones you'd set. Now only the hot cue that changed is saved over; yours stay in the other slots.
+- **A file that couldn't be read** (`hotcues.json`, `beatgrids.json` or `crates.json`, damaged or held by another program) was replaced by an empty one at the next save. Now it's put aside as `<name>.unreadable-<time>.json`, with what it held, and the log says so; if it can't even be put aside, it isn't written over until Tandem starts again.
+- **A save that failed** (the disk full, the file held open) was never tried again. Now it's tried every 200 ms until it works.
+- **Each write reaches the disk** (flushed before it replaces the old file), so a power cut can't leave an empty file, and it's done outside the session's lock, so a slow disk never holds up MIDI or the screen.
+
+Nothing changes in a room: protocol version 21, as v0.17.2 to v0.18.2.
+
+**Not tried on a PC or a controller.** Checked by the unit tests only (each gap above has a test that failed before the fix, run on Linux here and on Linux and Windows in CI), and the Windows build and self-test in CI. Nobody has set hot cues or edited a grid in the app and restarted it, retagged a file in Serato, closed Tandem with the window, shut Windows down or pulled the power with it open, or tried any of it in a room.
+
+#### Test plan for saving hot cues and grids
+
+1. Load a track, set three hot cues and edit its grid (GRID, SLIP). Close Tandem with the window's ✕ and open it again. Load the track: are all three hot cues and the grid back?
+2. Set a hot cue, wait a second, then end `tandem.exe` in Task Manager. Open Tandem: is that hot cue there?
+3. Load a track in Tandem, set hot cues and edit the grid, and close Tandem. Open the track in Serato and analyse it (or change a cue there) so Serato writes its tags. Open Tandem and load it: are Tandem's hot cues and grid still there?
+4. In a room: your partner loads a track you have, with hot cues of theirs and a grid they edited. Close Tandem, open it, and load that track yourself: are their hot cues and grid there? Your own hot cues for it in other slots: still there?
+5. Your partner loads one of your tracks that has your hot cues, from their own copy without them, and sets one hot cue. Load the track yourself later: are yours all there, with theirs beside them?
+6. With Tandem closed, open `%LOCALAPPDATA%\Tandem\data\hotcues.json` in Notepad, delete a few characters in the middle and save. Open Tandem: is there a `hotcues.unreadable-….json` beside it, and does the log say so? Set a hot cue and restart: is it kept?
+
 ## Next candidates
 
 Rough priority order:
