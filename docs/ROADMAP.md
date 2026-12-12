@@ -941,7 +941,7 @@ Asked for by the owner ([#15](https://github.com/quellen-sol/tandem-dj/issues/15
 
 ### v0.18.3: hot cues and grid edits always saved
 
-Asked for by the owner: hot cues and beatgrid edits must save permanently. Since v0.17.2 they were saved, but some never were or didn't last:
+Asked for by the owner ([#13](https://github.com/quellen-sol/tandem-dj/issues/13)): "We also need Hot Cues and Beatgrid changes to save permanently". Since v0.17.2 they were saved, but some never were or didn't last:
 
 - **A file whose tags were rewritten** (Serato does that when it analyses a track or saves its cues) got a new content hash, so its hot cues and edited grid were left behind. Now, when a file at the same place changes but keeps its length, what was saved for it before goes with it (`was` in the library cache). The old entries stay, for any copy still as it was. Another song saved under the same name, of another length, gets nothing.
 - **What a partner's load brought** (their hot cues, their edited grid) wasn't saved by your booth, nor what a resync brought (joining a room, or the room remade after a cut). Now everything a deck shows is watched, however it got there: each hot cue that changes is saved, every one a load brings, and a grid when it's an edit. Only a reset forgets an edited grid; a partner's load without an edit leaves yours.
