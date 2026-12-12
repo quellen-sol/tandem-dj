@@ -4,7 +4,7 @@ Back-to-back DJing with friends, from anywhere. Up to four DJs in different plac
 
 **Personal, non-commercial use only.** See [TERMS.md](TERMS.md).
 
-> **Status: v0.17.** Windows only. Rooms of up to four DJs, your own crates shared live with the room, four decks, BPM and key detection, beatgrid editing, sync with a master you pick, key lock, loops, level meters, crossfader curves, jog wheels that spin on like Serato, effects, a broadcast view for streams, broadcaster-only booths, a step-by-step setup for any MIDI controller and a ready-made DDJ-FLX6 mapping all work. New in this version and not yet tried on a controller: key sync that keeps a deck in the master's key until you release it (the SC Live 4's KEY LOCK button holds for it), a tempo range for each deck up to ±100% (SHIFT + PITCH BEND on the SC Live 4), and sweep FX on the filter knobs: echo, noise and wash out (the SC Live 4's SWEEP FX buttons). New in v0.17.2, and not yet tried in a room: the Drop Matcher, which works out when to start a track so two drops land together and places the hot cues for it, and hot cues saved with the track. New in v0.17.3, and not yet tried on hardware: a [VINYL](#vinyl-mode) button for each deck, on screen, on the SC Live 4 and on the Inpulse 200 MK2 (the DDJ-FLX6 has none bound yet: Learn one), and the SC Live 4's crossfader assign arrows, whose messages are taken from another program's mapping. Everyone in a room needs v0.17.2 or v0.17.3. There are ready-made Denon SC Live 4 and Hercules DJControl Inpulse 200 MK2 mappings, mostly not yet tried on the hardware. This is still an early version for a few friends (and a broadcaster) to try. See [docs/ROADMAP.md](docs/ROADMAP.md) for what's next and a test plan.
+> **Status: v0.18.** Windows only. Rooms of up to four DJs, your own crates shared live with the room, four decks, BPM and key detection, beatgrid editing, sync with a master you pick, key lock, loops, level meters, crossfader curves, jog wheels that spin on like Serato, effects, a broadcast view for streams, broadcaster-only booths, a step-by-step setup for any MIDI controller and a ready-made DDJ-FLX6 mapping all work. New in this version and not yet tried on a controller: key sync that keeps a deck in the master's key until you release it (the SC Live 4's KEY LOCK button holds for it), a tempo range for each deck up to ±100% (SHIFT + PITCH BEND on the SC Live 4), and sweep FX on the filter knobs: echo, noise and wash out (the SC Live 4's SWEEP FX buttons). New in v0.17.2, and not yet tried in a room: the Drop Matcher, which works out when to start a track so two drops land together and places the hot cues for it, and hot cues saved with the track. New in v0.17.3, and not yet tried on hardware: a [VINYL](#vinyl-mode) button for each deck, on screen, on the SC Live 4 and on the Inpulse 200 MK2 (the DDJ-FLX6 has none bound yet: Learn one), and the SC Live 4's crossfader assign arrows, whose messages are taken from another program's mapping. New in v0.18.0, and not yet tried on a PC: [recording the set](#recording-the-set) to a WAV file with **● REC**. Everyone in a room needs v0.17.2 or later (v0.17.2, v0.17.3 and v0.18.0 share rooms). There are ready-made Denon SC Live 4 and Hercules DJControl Inpulse 200 MK2 mappings, mostly not yet tried on the hardware. This is still an early version for a few friends (and a broadcaster) to try. See [docs/ROADMAP.md](docs/ROADMAP.md) for what's next and a test plan.
 
 ## How it works
 
@@ -283,6 +283,18 @@ They sit where the filter is, before the channel fader, so your headphone cue he
 
 **On screen,** the two-deck mixer has the four buttons in its title row; in the four-deck and compact mixers, click the knob row's name (FILTER, ECHO, NOISE, WASH or OFF). Clicking the one that's lit turns sweep FX off. **On the SC Live 4,** its four SWEEP FX buttons pick them, lit while chosen. On other controllers, learn the **Sweep FX button** rows in the Mixer group.
 
+## Recording the set
+
+**● REC** in the top bar records the set to a WAV file on your PC. It starts the moment you press it. Press it again (it shows **■ REC** and how long it's been going) to stop, and the file is saved by itself, with no questions: Tandem says where, and **📁** beside REC shows it in Explorer.
+
+- **Where:** your Music folder (Windows' own, wherever you've moved it), as `Tandem recording 2026-12-11 19-42-05.wav`, the date and time you pressed REC. It never overwrites a file: another one from the same second gets ` (2)`. **Settings → Audio → Recordings folder** picks another folder.
+- **What:** the room's master mix, as the master meter reads it: every deck after its channel fader, the crossfader and the effects. Not your headphone cue, and not your own master level, so how loud your speakers are doesn't change the recording. Lossless 24-bit, 48 kHz stereo WAV, about 1 GB an hour. Red on the master meter is soft-clipped in the recording too.
+- **Every move in its place.** The recording runs as far behind the room as the broadcast feed (half a second, or your broadcast delay), so your partners' moves are in it exactly where they made them, not half a round trip late as you heard them. That's why it takes that long to save after you stop.
+- **Only your PC records.** Each DJ who wants a copy presses REC on their own. Copies of the same moments are the same, whoever records them.
+- **Long sets:** a WAV file can't be over 4 GB, so after about 4 hours 8 minutes the recording goes on in `… part 2.wav`, with nothing lost at the join.
+- **Closing Tandem** while recording saves the file first. **If Tandem crashes,** the file plays up to about the last second, and the next start repairs it and says where it is.
+- It keeps recording while you host, join or leave a room. Joining switches to the room's clock, which can leave a short gap at that moment.
+
 ## Small screens
 
 Tandem fits laptop screens, down to a 1080p laptop at 175% display scaling.
@@ -373,7 +385,7 @@ tandem.exe --data-dir C:\temp\tandem-bob
 
 Host in one window and join `127.0.0.1` from the other.
 
-## Known limits in v0.17
+## Known limits in v0.18
 
 - **Decks and DJs:** 4 decks and up to 4 DJs per room, plus up to 4 broadcasters. Every DJ can touch every deck: there are no deck assignments. There's one sync master: you can't sync two groups of decks to two different tempos. The host's PC carries everyone's moves and tracks, so its connection matters most.
 - **Beatgrids:** detection finds big, steady tempo changes but not gradual drifts, and doesn't find bars (the "1"). Some tracks come out at half or double time (87 instead of 174, say): **½** and **×2** under GRID fix that. Set markers by hand for both: see [Fixing a beatgrid](#fixing-a-beatgrid). A grid can have up to 32 markers, and every bar is 4 beats. Hot cues and play aren't snapped to the beat, except on a synced deck (loops are: see [Loops](#loops)). Quantized loops count bars from the beat you press IN on, not from the grid's bar 1.
@@ -388,6 +400,7 @@ Host in one window and join `127.0.0.1` from the other.
 - **Hot cues** have no names or labels; the Drop Matcher's **▶ B** flag is only on your screen and goes when Tandem closes. Each booth saves its own hot cues: a track your partner loads comes with theirs, and yours change only when a hot cue on that deck does.
 - **Crates:** a crate remembers each track by where the file is, so a file you move drops out of it. There's no picking several tracks at once: drag them in one at a time (a whole folder can be shared live as it is). You can't reorder a crate by hand.
 - **Sharing live:** up to 500 tracks a list, and only the DJ who shares a list can change it. Lists aren't shared again by themselves in your next room.
+- **Recording:** WAV only (no MP3 or FLAC), the master mix only (no separate decks or microphone), at 48 kHz. Each DJ records on their own PC.
 - **Security:** traffic isn't encrypted by Tandem itself. Use Tailscale, which is encrypted. The room code is a simple gate, not a password.
 
 ## Troubleshooting

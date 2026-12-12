@@ -866,6 +866,30 @@ On the SC Live 4, in computer mode before opening Tandem, with Settings → Cont
 5. Click ◀ • ▶ on screen: do the unit's arrows follow? In a room with two DJs, does the other DJ's click move them too?
 6. Unplug the unit, put channel 1 on THRU on screen, and plug it back in (choose it again in Settings → Controller if it doesn't reconnect): do its arrows show THRU?
 
+## Round 18 (v0.18): recording the set
+
+Asked for by the owner ([#9](https://github.com/quellen-sol/tandem-dj/issues/9)): a button that records the session to an audio file, starting the moment it's pressed and saved by itself on stop, in the Music folder.
+
+- **● REC in the top bar.** It starts recording at once; **■ REC** with the time so far stops it, and the file is saved with no dialog. Tandem says where it went (a message, and **📁** beside REC shows it in Explorer); hovering over the button while it records shows the file.
+- **The file:** `Tandem recording <date> <time>.wav` in the Music folder (`directories`' audio folder: Windows' known Music folder), or the folder picked in **Settings → Audio → Recordings folder**. It never overwrites a file (` (2)`, ` (3)` …). Lossless: 24-bit, 48 kHz stereo WAV (`WAVE_FORMAT_EXTENSIBLE`). Past 4 GB (about 4 h 8 min) it goes on in `… part 2.wav`.
+- **What's in it:** the room's master mix as the master meter reads it, as the roadmap's "recording the broadcast lane" had it: rendered from the room's timeline a broadcast delay behind, so every DJ's moves are exactly where they were made, and the same on every booth. Not the headphone cue, not this booth's master or broadcast level, not the sync click.
+- **The sound card never waits for it.** The recorder is a thread of its own that renders the room itself (`record::Recorder`); the audio callbacks are unchanged.
+- **Closing or crashing:** closing Tandem finishes the file. The header is brought up to date every second, so after a crash the file plays to within a second of the end, and the next start repairs it from `recording.txt` in Tandem's data folder and says where it is.
+- Protocol version 21, as v0.17.2 and v0.17.3: they share a room with v0.18.0.
+
+**Not tried on a PC.** The recorder was checked by the unit tests (the file's format, that a standard decoder reads it back, sample for sample against the master bus, the parts past 4 GB, never overwriting, a crash and its repair, falling behind) and by the self-test, which records the same second on two booths and gets the same file, and records on its own thread for 0.3 s. The Windows build and its self-test pass in CI. Nobody has pressed REC in the app, seen the button, listened to a recording, used the folder picker, checked the file name's local time or the Music folder on a real PC, closed Tandem or crashed it mid-recording, or recorded for hours (the second part past 4 GB was tested with small files only).
+
+### Test plan for recording
+
+1. Start Tandem, play a track and press **● REC**. Does it turn red and count up? Hover over it: is the file in your Music folder, named with today's date and the time you pressed it?
+2. Mix for a minute (fader, crossfader, EQ, an effect), with a deck cued in the headphones and your master level turned down. Press **■ REC**. After about half a second, does a message say where the file was saved? Does **📁** open Explorer on it?
+3. Play the file: does it start when you pressed REC and end when you stopped? Is it the mix, at full level, without the headphone-only deck? Does it play in Windows Media Player and in your DAW, at 24-bit 48 kHz?
+4. Press REC twice within the same second (REC, stop, REC): is the second file `… (2).wav`, and the first one untouched?
+5. In a room with two DJs, both press REC, the other DJ does a few cuts, both stop. Are the cuts in your file exactly where they were made? Are the two files the same?
+6. **Settings → Audio → Recordings folder → Change…**: pick another folder. Does the next recording go there? **Music folder** puts it back; **Open** opens it.
+7. Record, then close Tandem with the window's ✕: is the file there and complete? Record, then end `tandem.exe` in Task Manager: does the file play up to about then, and does the next start say it was saved?
+8. Record for a long set (an hour or more) with the CPU busy: any gaps or clicks?
+
 ## Next candidates
 
 Rough priority order:
@@ -876,7 +900,6 @@ Rough priority order:
 4. **Lower UI CPU:** redraw waveforms only when they change (the frame rate cap is done).
 5. **Serato cue points and loops** from the Markers2 tag.
 6. **Lower-latency audio:** WASAPI exclusive mode or ASIO.
-7. **Recording** the broadcast lane to WAV.
-8. **More effects:** a repeater (capturing a beat-long slice every lane agrees on), flanger, filter-echo and echo-out; a master bank for the FLX6's MST; effects in the headphone cue; a DDJ-SB2/SB3 profile with its strip, and the FLX4/DDJ-400 strips; PAD FX and Merge FX on the FLX6.
-9. **Encrypted transport** (QUIC/TLS) and an optional relay server, so neither DJ needs Tailscale or port forwarding.
-10. **"→" shows as a box** in some of the app's text (egui's font lacks it).
+7. **More effects:** a repeater (capturing a beat-long slice every lane agrees on), flanger, filter-echo and echo-out; a master bank for the FLX6's MST; effects in the headphone cue; a DDJ-SB2/SB3 profile with its strip, and the FLX4/DDJ-400 strips; PAD FX and Merge FX on the FLX6.
+8. **Encrypted transport** (QUIC/TLS) and an optional relay server, so neither DJ needs Tailscale or port forwarding.
+9. **"→" shows as a box** in some of the app's text (egui's font lacks it).
