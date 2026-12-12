@@ -814,6 +814,22 @@ In a room with two DJs:
 19. Load a track with saved hot cues: does the other booth get them? Does the broadcast stream (and broadcast view) behave as before, with no window or flag?
 20. In the other booth, load the same track from its own library: does it bring that booth's hot cues? Change one there: are they saved in that booth, and not in the first until it changes one too?
 
+## Not released yet
+
+- **The crossfader assign arrows on the Denon SC Live 4.** The arrows below each mixer channel put it on the crossfader's left, its right or THRU, for the whole room, like ◀ • ▶ on screen, and Tandem sends them the room's choice for their lights. The messages are Mixxx's reading (note 0x0F on channels 1 to 4, the value saying where), which it copied from its Prime 4 mapping: not yet tried on a unit. Saved SC Live 4 mappings pick it up (preset 16), unless the DJ put something else on those notes.
+- **Learn** has the crossfader assign for any controller, in each deck's channel group: **◀** and **▶** for a button on each side (pressed again on the side the channel is on: THRU), lit for the side, or **◀ • ▶ in one** for a switch that says where it is.
+
+### Test plan for the crossfader assign on the SC Live 4
+
+On the SC Live 4, in computer mode before opening Tandem, with Settings → Controller open:
+
+1. Press each arrow below channel 1. What does **Last message** say for each? (Note 0x0F on ch 1 with 0, 1 or 2 is what Tandem expects.)
+2. Close Settings. Press the left arrow on channel 1: does deck A's ◀ light on screen, and do the unit's arrows show left? The right arrow: ▶, and right? What gets you to THRU (•), and what do the arrows show then?
+3. Do the same on channels 2, 3 and 4 (decks B, C and D), with a side switched to C or D by DECK, and with SHIFT held: always the channel's own deck?
+4. Put a deck on each side, play both and move the crossfader: does each follow its side, with the curve you picked? Put one on THRU: does the crossfader leave it alone?
+5. Click ◀ • ▶ on screen: do the unit's arrows follow? In a room with two DJs, does the other DJ's click move them too?
+6. Unplug the unit, put channel 1 on THRU on screen, and plug it back in (choose it again in Settings → Controller if it doesn't reconnect): do its arrows show THRU?
+
 ## Next candidates
 
 Rough priority order:
@@ -827,5 +843,4 @@ Rough priority order:
 7. **Recording** the broadcast lane to WAV.
 8. **More effects:** a repeater (capturing a beat-long slice every lane agrees on), flanger, filter-echo and echo-out; a master bank for the FLX6's MST; effects in the headphone cue; a DDJ-SB2/SB3 profile with its strip, and the FLX4/DDJ-400 strips; PAD FX and Merge FX on the FLX6.
 9. **Encrypted transport** (QUIC/TLS) and an optional relay server, so neither DJ needs Tailscale or port forwarding.
-10. **Crossfader assign from the controller**, for controllers with assign switches.
-11. **"→" shows as a box** in some of the app's text (egui's font lacks it).
+10. **"→" shows as a box** in some of the app's text (egui's font lacks it).

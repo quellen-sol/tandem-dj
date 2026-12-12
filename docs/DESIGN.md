@@ -288,6 +288,8 @@ The curve is part of the room, like the curve switch on a club mixer. A `Crossfa
 
 Each channel also has an assign switch (`RoomState::xf_assign`, set by `XfAssign`): side A (left), side B (right), or THRU, where the crossfader leaves it alone. Decks A and C start on side A, B and D on side B.
 
+On a controller there are two kinds of assign control. `Target::XfAssign` is one that says where it is: its value 0 is side A, 1 THRU and 2 side B (a 0–127 control is read in thirds, `mapping::xf_side`), and its light is sent the room's position the same way, so a unit that shows the position can follow a change made elsewhere. `Target::XfAssignSide { side }` is a button for one side: a press puts the channel there, or through when it's there already, and it's lit while the channel is there. Both send `Action::XfAssign` with a value, never a toggle, so a late move lands the same everywhere. Neither is layered. The Denon SC Live 4 preset (version 16) has its arrows as `XfAssign` on note 0x0F of channels 1–4, Mixxx's reading, which Mixxx copied from its Prime 4 mapping (`docs/controllers/denon-sc-live-4.md`); the step-by-step setup doesn't ask for either.
+
 | Curve | Each deck in the middle | Shape |
 |---|---|---|
 | Linear | −6 dB | straight fades across the whole travel |
