@@ -21,7 +21,7 @@
 use crate::config::{step_tempo_range, DEFAULT_TEMPO_RANGE};
 use crate::meter::{to_db, Levels};
 use crate::model::{
-    deck_letter, Action, RoomState, SweepFx, BEAT_LOOPS, DECKS, FX_BEATS, FX_SLOTS, ROLLS,
+    deck_letter, Action, RoomState, SweepFx, XfSide, BEAT_LOOPS, DECKS, FX_BEATS, FX_SLOTS, ROLLS,
     TEMPO_MAX, TEMPO_MIN,
 };
 use crate::render::LocalParams;
@@ -239,6 +239,23 @@ pub enum Target {
     Pfl {
         deck: u8,
     },
+    /// The channel's crossfader assign, from a control that says where it
+    /// is: 0 puts the channel on the crossfader's left (A), 1 through
+    /// (THRU) and 2 on its right (B), as Mixxx reads the Denon SC Live 4's
+    /// and Prime 4's (see [`xf_side`]). A control that sends 0 to 127 is
+    /// read in thirds. Its light is sent the room's position the same way,
+    /// for a controller that shows it.
+    XfAssign {
+        deck: u8,
+    },
+    /// A crossfader assign button for one side (`side`, A or B), like an
+    /// arrow below a channel: puts the channel on that side, or through
+    /// (THRU) when it's there already. Lit while the channel is on that
+    /// side.
+    XfAssignSide {
+        deck: u8,
+        side: XfSide,
+    },
     /// Turning a jog wheel that sends the same message for its platter and
     /// its edge: it scratches while the touch sensor says a hand is on top,
     /// and nudges the rest of the time.
@@ -411,6 +428,14 @@ impl Target {
                 format!("Sweep FX button: {} (again: off)", kind.label())
             }
             Target::Pfl { deck: d } => format!("Deck {} · Headphone cue", deck(d)),
+            Target::XfAssign { deck: d } => {
+                format!("Deck {} · Crossfader assign (◀ • ▶ in one)", deck(d))
+            }
+            Target::XfAssignSide { deck: d, side } => format!(
+                "Deck {} · Crossfader assign {} (again: THRU)",
+                deck(d),
+                if side == XfSide::B { "▶" } else { "◀" }
+            ),
             Target::Jog { deck: d } => {
                 format!("Deck {} · Jog wheel, both (touch decides)", deck(d))
             }
@@ -508,6 +533,8 @@ impl Target {
             | Trim { deck }
             | Filter { deck }
             | Pfl { deck }
+            | XfAssign { deck }
+            | XfAssignSide { deck, .. }
             | Jog { deck }
             | JogPlatter { deck }
             | JogEdge { deck }
@@ -652,7 +679,13 @@ impl Target {
                 self::PadMode::BeatLoops => Part::BeatLoops,
                 self::PadMode::Rolls => Part::Rolls,
             },
-            Trim { .. } | Eq { .. } | Filter { .. } | Volume { .. } | Pfl { .. } => Part::Channel,
+            Trim { .. }
+            | Eq { .. }
+            | Filter { .. }
+            | Volume { .. }
+            | Pfl { .. }
+            | XfAssign { .. }
+            | XfAssignSide { .. } => Part::Channel,
             Target::SweepFx { .. } | Crossfader | CueMix | HeadphoneLevel | MasterLevel => {
                 Part::Mixer
             }
@@ -755,6 +788,10 @@ impl Target {
             v.push(Target::Filter { deck: d });
             v.push(Target::Volume { deck: d });
             v.push(Target::Pfl { deck: d });
+            v.push(Target::XfAssign { deck: d });
+            for side in [XfSide::A, XfSide::B] {
+                v.push(Target::XfAssignSide { deck: d, side });
+            }
         }
         for kind in SweepFx::ALL {
             v.push(Target::SweepFx { kind });
@@ -990,6 +1027,30 @@ impl Binding {
     }
 }
 
+/// Where a crossfader assign switch's value puts its channel (see
+/// [`Target::XfAssign`]): 0 on the crossfader's left, 1 through and 2 on
+/// its right, as Mixxx's mappings for the Denon SC Live 4 and Prime 4 read
+/// note 0x0F. Any other value is read in thirds of 0 to 127, for a switch
+/// sent as a CC (0, 64 and 127).
+pub fn xf_side(val: u8) -> XfSide {
+    let i = if val <= 2 {
+        val
+    } else {
+        (val as u16 * 3 / 128) as u8
+    };
+    XfSide::ALL[i.min(2) as usize]
+}
+
+/// What a crossfader assign switch says for `side`, sent back to it as its
+/// light: the reverse of [`xf_side`].
+pub fn xf_value(side: XfSide) -> u8 {
+    match side {
+        XfSide::A => 0,
+        XfSide::Thru => 1,
+        XfSide::B => 2,
+    }
+}
+
 /// The side of a controller a deck plays on: 0 for the left (decks A and
 /// C), 1 for the right (B and D).
 pub fn side_of(deck: u8) -> usize {
@@ -1165,7 +1226,7 @@ impl DeckDisplayPace {
 }
 
 /// Bump when built-in presets gain controls; saved mappings pick them up.
-pub const PRESET_VERSION: u32 = 15;
+pub const PRESET_VERSION: u32 = 16;
 /// The first preset version whose decks can take turns on a side's controls
 /// (see [`Binding::layered`]): the Denon SC Live 4's.
 const FIRST_LAYERED_PRESET: u32 = 14;
@@ -2070,7 +2131,7 @@ pub(crate) fn sc_live_4_preset_13() -> Mapping {
 /// FX buttons.
 #[cfg(test)]
 pub(crate) fn sc_live_4_preset_14() -> Mapping {
-    let mut m = builtin_preset("SC LIVE 4").unwrap();
+    let mut m = sc_live_4_preset_15();
     m.preset_version = 14;
     m.bindings.retain(|b| {
         !matches!(
@@ -2082,6 +2143,17 @@ pub(crate) fn sc_live_4_preset_14() -> Mapping {
                 | Target::SweepFx { .. }
         )
     });
+    m
+}
+
+/// The Denon SC Live 4's built-in mapping as it was at preset 15: no
+/// crossfader assign.
+#[cfg(test)]
+pub(crate) fn sc_live_4_preset_15() -> Mapping {
+    let mut m = builtin_preset("SC LIVE 4").unwrap();
+    m.preset_version = 15;
+    m.bindings
+        .retain(|b| !matches!(b.target, Target::XfAssign { .. }));
     m
 }
 
@@ -2892,11 +2964,16 @@ impl MidiEngine {
         }
 
         match raw {
-            RawMidi::NoteOn { ch, note, .. } => {
-                self.button(Trigger::note(ch, note), true, room, &mut out)
+            RawMidi::NoteOn { ch, note, vel } => {
+                let trig = Trigger::note(ch, note);
+                self.xf_switch(trig, vel, &mut out);
+                self.button(trig, true, room, &mut out)
             }
             RawMidi::NoteOff { ch, note } => {
-                self.button(Trigger::note(ch, note), false, room, &mut out)
+                // A switch's 0, sent as a note on of velocity 0.
+                let trig = Trigger::note(ch, note);
+                self.xf_switch(trig, 0, &mut out);
+                self.button(trig, false, room, &mut out)
             }
             RawMidi::PitchBend { ch, val } => {
                 let trig = Trigger {
@@ -2910,6 +2987,7 @@ impl MidiEngine {
                 if self.position(ch, cc, val, room, &mut out) {
                     return out;
                 }
+                self.xf_switch(Trigger::cc(ch, cc), val, &mut out);
                 // 14-bit pair: coarse on CC n, fine on CC n+32.
                 if (32..64).contains(&cc) {
                     let coarse = Trigger::cc(ch, cc - 32);
@@ -2939,6 +3017,23 @@ impl MidiEngine {
             }
         }
         out
+    }
+
+    /// A crossfader assign switch ([`Target::XfAssign`]) says where it is:
+    /// its channel goes there. Sent even where the room has the channel
+    /// already, as the room may not have caught up with the switch's last
+    /// move yet.
+    fn xf_switch(&self, trig: Trigger, val: u8, out: &mut Vec<MidiOut>) {
+        let switch = |b: &Binding| b.trigger == trig && matches!(b.target, Target::XfAssign { .. });
+        if !self.mapping.bindings.iter().any(switch) {
+            return;
+        }
+        for b in self.active(trig) {
+            if let Target::XfAssign { deck } = b.target {
+                let side = xf_side(val);
+                out.push(MidiOut::Action(Action::XfAssign { deck, side }));
+            }
+        }
     }
 
     fn button(&mut self, trig: Trigger, down: bool, room: &RoomState, out: &mut Vec<MidiOut>) {
@@ -3057,6 +3152,14 @@ impl MidiEngine {
                     out.push(MidiOut::Action(Action::SweepFx { kind }));
                 }
                 Target::Pfl { deck } if down => out.push(MidiOut::TogglePfl(deck)),
+                Target::XfAssignSide { deck, side } if down => {
+                    let side = if room.xf_assign[deck as usize] == side {
+                        XfSide::Thru
+                    } else {
+                        side
+                    };
+                    out.push(MidiOut::Action(Action::XfAssign { deck, side }));
+                }
                 Target::JogTouch { deck } => {
                     let d = deck as usize;
                     let scratching = room.decks[d].scratching;
@@ -3936,7 +4039,14 @@ impl MidiEngine {
                 }
             }
             if in_use.insert(key) || (on && !out[i].1) {
-                out[i] = (key, on, if on { lit } else { unlit });
+                let value = match b.target {
+                    // A switch is sent where the room has it, as it says
+                    // where it is.
+                    Target::XfAssign { deck } => xf_value(room.xf_assign[deck as usize]),
+                    _ if on => lit,
+                    _ => unlit,
+                };
+                out[i] = (key, on, value);
             }
         }
         out
@@ -3969,6 +4079,9 @@ impl MidiEngine {
             }
             Target::SweepFx { kind } => room.sweep_fx == Some(kind),
             Target::Pfl { deck } => local.pfl[deck as usize],
+            // (Its value is the position: see `light_states`.)
+            Target::XfAssign { deck } => room.xf_assign[deck as usize] != XfSide::Thru,
+            Target::XfAssignSide { deck, side } => room.xf_assign[deck as usize] == side,
             // Lit while looping; LOOP IN also while it waits for LOOP OUT.
             Target::LoopIn { deck } => {
                 let d = &room.decks[deck as usize];
@@ -4382,6 +4495,12 @@ const DENON_ROLL_PAD: Option<(u8, u8)> = Some((63, 17));
 /// KEY LOCK (note 0x22) works as in Engine OS ([`Target::KeyLockOrSync`]):
 /// a tap is key lock, holding it key sync, and SHIFT + it releases key
 /// sync. Preset version 15 adds it.
+///
+/// The crossfader assign arrows below each mixer channel are
+/// [`Target::XfAssign`] on note 0x0F of the channel's MIDI channel, which
+/// says where the channel is (0 left, 1 THRU, 2 right) and is sent the
+/// room's back. That's Mixxx's reading, taken from its Prime 4 mapping and
+/// not seen on an SC Live 4. Preset version 16 adds it.
 fn denon_sc_live_4(device: &str) -> Mapping {
     let mut m = Mapping::empty(device);
     m.preset = Some("Denon SC Live 4".to_string());
@@ -4470,6 +4589,12 @@ fn denon_sc_live_4(device: &str) -> Mapping {
         m.bind(Trigger::cc(mx, 0x0B), Target::Filter { deck });
         m.bind(Trigger::cc(mx, 0x0E), Target::Volume { deck });
         m.bind(Trigger::note(mx, 0x0D), Target::Pfl { deck }).light = DENON_BUTTON;
+        // The crossfader assign arrows below the channel: the channel says
+        // where it is on note 0x0F, 0 left, 1 THRU and 2 right, by Mixxx's
+        // mapping (its Prime 4's, whose switch has three positions), and is
+        // sent the room's the same way, for the arrows' lights. Not seen on
+        // a unit. (Since preset 16.)
+        m.bind(Trigger::note(mx, 0x0F), Target::XfAssign { deck });
         // Pad mode buttons, and the pads in each mode.
         for (note, mode) in [
             (0x0B, PadMode::HotCues),
@@ -6897,7 +7022,7 @@ mod tests {
         assert_eq!(plain.deck_displays, preset.deck_displays);
         assert_eq!(plain.upgrade_from(&preset), 0, "only once");
         // As that DJ had it, calibrated.
-        for b in &preset.bindings {
+        for b in &sc_live_4_preset_15().bindings {
             if b.target.part() == Part::Channel && b.target.deck().is_some_and(|d| d >= 2) {
                 saved.bindings.push(Binding {
                     light: None,
@@ -7037,11 +7162,12 @@ mod tests {
     #[test]
     fn saved_sc_live_4_mappings_gain_the_sweep_fx_buttons() {
         let preset = builtin_preset("SC LIVE 4").unwrap();
-        assert_eq!(preset.preset_version, 15);
+        assert_eq!(preset.preset_version, 16);
         let mut plain = sc_live_4_preset_14();
         // The 4 buttons; preset 15 also brought 8 for KEY LOCK (and SHIFT +
-        // it) and 8 for SHIFT + PITCH BEND (the tempo range).
-        assert_eq!(plain.upgrade_from(&preset), 4 + 16);
+        // it) and 8 for SHIFT + PITCH BEND (the tempo range), and preset 16
+        // the 4 crossfader assigns.
+        assert_eq!(plain.upgrade_from(&preset), 4 + 16 + 4);
         assert_eq!(lacks(&preset, &plain), [] as [String; 0]);
         assert_eq!(lacks(&plain, &preset), [] as [String; 0]);
         assert_eq!(plain.preset_version, PRESET_VERSION);
@@ -7053,7 +7179,7 @@ mod tests {
         saved.bind(Trigger::note(4, 0x40), Target::LoopHalve { deck: 0 });
         saved.jog_ticks_per_rev = Some(1012.0);
         let mine = saved.clone();
-        assert_eq!(saved.upgrade_from(&preset), 3 + 16);
+        assert_eq!(saved.upgrade_from(&preset), 3 + 16 + 4);
         assert_eq!(saved.jog_ticks_per_rev, Some(1012.0));
         assert_eq!(
             lacks(&mine, &saved),
@@ -7076,6 +7202,237 @@ mod tests {
             let preset = builtin_preset(port).unwrap();
             let mut saved = preset.clone();
             saved.preset_version = 14;
+            assert_eq!(saved.upgrade_from(&preset), 0, "{port}");
+            assert_eq!(saved, preset);
+        }
+    }
+
+    /// Story 6, AC1 and AC4: the arrows below each mixer channel say where
+    /// the channel is on note 0x0F of its MIDI channel (Mixxx's reading: 0
+    /// left, 1 THRU, 2 right), and are sent the room's position back the
+    /// same way, whoever changed it (these arrows, the mouse, another DJ).
+    #[test]
+    fn sc_live_4_crossfader_assign_arrows() {
+        let mut e = sc_live_4();
+        let local = LocalParams::default();
+        let mut room = RoomState::default();
+        let assign = |deck: u8, side: XfSide| act(Action::XfAssign { deck, side });
+        for deck in 0..4u8 {
+            for (v, side) in [
+                (0x00, XfSide::A),
+                (0x01, XfSide::Thru),
+                (0x02, XfSide::B),
+                (0x01, XfSide::Thru),
+                (0x00, XfSide::A),
+            ] {
+                assert_eq!(
+                    e.handle(&[0x90 | deck, 0x0F, v], &room, &local),
+                    assign(deck, side),
+                    "channel {} sent {v}",
+                    deck + 1
+                );
+            }
+        }
+        // A note off is a 0 too: the left.
+        assert_eq!(
+            e.handle(&[0x82, 0x0F, 0x40], &room, &local),
+            assign(2, XfSide::A)
+        );
+        // SHIFT held, or both sides on decks C and D: still the channel's
+        // own (a mixer channel doesn't take turns).
+        e.handle(&[0x94, 0x1C, 0x7F], &room, &local);
+        assert_eq!(
+            e.handle(&[0x91, 0x0F, 0x01], &room, &local),
+            assign(1, XfSide::Thru)
+        );
+        e.handle(&[0x94, 0x1C, 0x00], &room, &local);
+        for side in [0x94, 0x95] {
+            tap(&mut e, side, 0x1F);
+        }
+        assert_eq!(e.side_decks(), [2, 3]);
+        assert_eq!(
+            e.handle(&[0x90, 0x0F, 0x02], &room, &local),
+            assign(0, XfSide::B)
+        );
+        // The pads' note 0x0F, on the sides' channels, is still the pads'.
+        assert!(matches!(
+            &tap(&mut e, 0x94, 0x0F)[..],
+            [MidiOut::Action(Action::HotCue { deck: 2, slot: 0 }), ..]
+        ));
+        // The lights: the room's position, on the same note.
+        let lights = |e: &MidiEngine, room: &RoomState| -> Vec<Option<u8>> {
+            let all = e.lights(room, &local);
+            (0..4u8)
+                .map(|mx| all.iter().find(|l| l.0 == (0x90 | mx, 0x0F)).map(|l| l.1))
+                .collect()
+        };
+        assert_eq!(
+            lights(&e, &room),
+            [Some(0), Some(2), Some(0), Some(2)],
+            "A and C start on the left, B and D on the right"
+        );
+        for (deck, side, now) in [
+            (0, XfSide::Thru, [1, 2, 0, 2]),
+            (1, XfSide::A, [1, 0, 0, 2]),
+            (3, XfSide::Thru, [1, 0, 0, 1]),
+            (2, XfSide::B, [1, 0, 2, 1]),
+        ] {
+            room.xf_assign[deck] = side;
+            assert_eq!(lights(&e, &room), now.map(Some), "deck {deck} {side:?}");
+        }
+    }
+
+    #[test]
+    fn crossfader_assign_switch_values() {
+        let read: Vec<XfSide> = [0, 1, 2, 3, 42, 43, 64, 85, 86, 127]
+            .into_iter()
+            .map(xf_side)
+            .collect();
+        use XfSide::*;
+        assert_eq!(read, [A, Thru, B, A, A, Thru, Thru, Thru, B, B]);
+        for side in XfSide::ALL {
+            assert_eq!(xf_side(xf_value(side)), side);
+        }
+        // A switch sent as a CC: 0, 64 and 127.
+        let mut m = Mapping::empty("test");
+        m.bind(Trigger::cc(0, 0x40), Target::XfAssign { deck: 3 });
+        let mut e = MidiEngine::new(m, 0.08);
+        let (room, local) = (RoomState::default(), LocalParams::default());
+        for (v, side) in [(0, A), (64, Thru), (127, B)] {
+            assert_eq!(
+                e.handle(&[0xB0, 0x40, v], &room, &local),
+                act(Action::XfAssign { deck: 3, side })
+            );
+        }
+        // Its light is the note's only: a CC has none.
+        assert_eq!(e.lights(&room, &local), []);
+    }
+
+    /// Another controller's assign buttons, one for each side: learned in
+    /// the channel's group, each puts the channel on its side, and again
+    /// through. Lit while the channel is on its side.
+    #[test]
+    fn crossfader_assign_buttons_can_be_learned() {
+        let all = Target::all();
+        for d in 0..DECKS as u8 {
+            let i = all
+                .iter()
+                .position(|&t| t == Target::Pfl { deck: d })
+                .unwrap();
+            let left = Target::XfAssignSide {
+                deck: d,
+                side: XfSide::A,
+            };
+            let right = Target::XfAssignSide {
+                deck: d,
+                side: XfSide::B,
+            };
+            assert_eq!(
+                all[i + 1..i + 4],
+                [Target::XfAssign { deck: d }, left, right]
+            );
+            for t in [Target::XfAssign { deck: d }, left, right] {
+                assert_eq!(all.iter().filter(|&&x| x == t).count(), 1, "{t:?}");
+                assert_eq!(t.kind(), TargetKind::Button);
+                assert_eq!(t.group(), (Part::Channel, Some(d)));
+                assert!(!t.takes_turns());
+                assert!(t.label().contains(deck_letter(d as usize)), "{}", t.label());
+            }
+        }
+        let mut e = engine();
+        let local = LocalParams::default();
+        let mut room = RoomState::default();
+        for (note, side) in [(0x30, XfSide::A), (0x31, XfSide::B)] {
+            e.learn = Some(Target::XfAssignSide { deck: 1, side });
+            let out = e.handle(&[0x90, note, 0x7F], &room, &local);
+            assert!(
+                matches!(&out[..], [MidiOut::Learned(b)] if b.trigger == Trigger::note(0, note)),
+                "{out:?}"
+            );
+            e.handle(&[0x80, note, 0x00], &room, &local);
+        }
+        let press = |e: &mut MidiEngine, room: &RoomState, note: u8| {
+            let out = e.handle(&[0x90, note, 0x7F], room, &local);
+            assert_eq!(e.handle(&[0x80, note, 0x00], room, &local), []);
+            out
+        };
+        let lights = |e: &MidiEngine, room: &RoomState| {
+            let mut all = e.lights(room, &LocalParams::default());
+            all.sort();
+            all.into_iter().map(|l| l.1).collect::<Vec<u8>>()
+        };
+        let assign = |side: XfSide| act(Action::XfAssign { deck: 1, side });
+        // Deck B starts on the right.
+        assert_eq!(lights(&e, &room), [0, 0x7F]);
+        for (note, side, lit) in [
+            (0x30, XfSide::A, [0x7F, 0]),
+            (0x30, XfSide::Thru, [0, 0]),
+            (0x31, XfSide::B, [0, 0x7F]),
+            (0x31, XfSide::Thru, [0, 0]),
+            (0x30, XfSide::A, [0x7F, 0]),
+            (0x31, XfSide::B, [0, 0x7F]),
+        ] {
+            assert_eq!(press(&mut e, &room, note), assign(side), "{note:#x}");
+            room.xf_assign[1] = side;
+            assert_eq!(lights(&e, &room), lit, "{side:?}");
+        }
+        // The switch can be learned from a note too.
+        e.learn = Some(Target::XfAssign { deck: 0 });
+        let out = e.handle(&[0x90, 0x40, 0x02], &room, &local);
+        assert!(
+            matches!(&out[..], [MidiOut::Learned(b)] if b.trigger == Trigger::note(0, 0x40)),
+            "{out:?}"
+        );
+        assert_eq!(
+            e.handle(&[0x90, 0x40, 0x01], &room, &local),
+            act(Action::XfAssign {
+                deck: 0,
+                side: XfSide::Thru
+            })
+        );
+    }
+
+    /// A DJ's saved SC Live 4 mapping (preset 15) picks up the crossfader
+    /// assign by itself, and keeps what the DJ has on any of its notes.
+    #[test]
+    fn saved_sc_live_4_mappings_gain_the_crossfader_assign() {
+        let preset = builtin_preset("SC LIVE 4").unwrap();
+        assert_eq!(preset.preset_version, 16);
+        let mut plain = sc_live_4_preset_15();
+        assert_eq!(plain.upgrade_from(&preset), 4);
+        assert_eq!(lacks(&preset, &plain), [] as [String; 0]);
+        assert_eq!(lacks(&plain, &preset), [] as [String; 0]);
+        assert_eq!(plain.preset_version, PRESET_VERSION);
+        assert_eq!(plain.upgrade_from(&preset), 0, "only once");
+        // A DJ who put BACK on channel 2's note 0x0F.
+        let mut saved = sc_live_4_preset_15();
+        saved.bind(Trigger::note(1, 0x0F), Target::BrowseBack);
+        let mine = saved.clone();
+        assert_eq!(saved.upgrade_from(&preset), 3);
+        assert_eq!(
+            lacks(&mine, &saved),
+            [] as [String; 0],
+            "nothing taken away"
+        );
+        let mut e = MidiEngine::new(saved, 0.08);
+        assert_eq!(tap(&mut e, 0x91, 0x0F), [MidiOut::BrowseBack]);
+        assert_eq!(
+            send(&mut e, [0x93, 0x0F, 0x01]),
+            act(Action::XfAssign {
+                deck: 3,
+                side: XfSide::Thru
+            })
+        );
+        // The other presets have nothing new at 16.
+        for port in [
+            "DDJ-FLX6",
+            "DDJ-FLX4",
+            "DDJ-400",
+            "DJControl Inpulse 200 Mk2",
+        ] {
+            let preset = builtin_preset(port).unwrap();
+            let mut saved = preset.clone();
+            saved.preset_version = 15;
             assert_eq!(saved.upgrade_from(&preset), 0, "{port}");
             assert_eq!(saved, preset);
         }
@@ -7387,8 +7744,9 @@ mod tests {
         let mut plain = sc_live_4_preset_14();
         plain.jog_ticks_per_rev = Some(1012.0);
         // 8 for KEY LOCK; preset 15 also brought 8 for SHIFT + PITCH BEND
-        // (the tempo range) and the 4 Sweep FX buttons.
-        assert_eq!(plain.upgrade_from(&preset), 8 + 8 + 4);
+        // (the tempo range) and the 4 Sweep FX buttons, and preset 16 the 4
+        // crossfader assigns.
+        assert_eq!(plain.upgrade_from(&preset), 8 + 8 + 4 + 4);
         assert_eq!(lacks(&preset, &plain), [] as [String; 0]);
         assert_eq!(lacks(&plain, &preset), [] as [String; 0]);
         assert_eq!(plain.preset_version, PRESET_VERSION);
@@ -7417,8 +7775,12 @@ mod tests {
                 .layered = true;
         }
         // The right side's, and preset 15's 8 tempo range bindings and 4
-        // Sweep FX buttons.
-        assert_eq!(custom.upgrade_from(&preset), 4 + 8 + 4, "the right side's");
+        // Sweep FX buttons, and preset 16's 4 crossfader assigns.
+        assert_eq!(
+            custom.upgrade_from(&preset),
+            4 + 8 + 4 + 4,
+            "the right side's"
+        );
         let mut e = MidiEngine::new(custom, 0.08);
         for deck in [0, 2] {
             assert_eq!(tap(&mut e, 0x94, 0x22), act(Action::Reloop { deck }));
@@ -7967,8 +8329,9 @@ mod tests {
         let mut plain = sc_live_4_preset_14();
         assert!(plain_ranges(&plain).is_empty());
         // 8 for the tempo ranges; preset 15 also brought 8 for KEY LOCK (and
-        // SHIFT + it) and the 4 Sweep FX buttons.
-        assert_eq!(plain.upgrade_from(&preset), 8 + 8 + 4);
+        // SHIFT + it) and the 4 Sweep FX buttons, and preset 16 the 4
+        // crossfader assigns.
+        assert_eq!(plain.upgrade_from(&preset), 8 + 8 + 4 + 4);
         assert_eq!(lacks(&preset, &plain), [] as [String; 0]);
         assert_eq!(lacks(&plain, &preset), [] as [String; 0]);
         assert_eq!(plain.preset_version, PRESET_VERSION);

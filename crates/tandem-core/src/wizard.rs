@@ -2739,8 +2739,8 @@ mod tests {
     /// Traktor's mapping has it.
     fn sc_live_4_on_four_decks() -> Mapping {
         let mut m = builtin_preset("SC LIVE 4").unwrap();
-        // (The setup doesn't ask for KEY LOCK or the Sweep FX buttons:
-        // Learn maps them.)
+        // (The setup doesn't ask for KEY LOCK, the Sweep FX buttons or the
+        // crossfader assign: Learn maps them.)
         m.bindings.retain(|b| {
             !b.rel.is_position()
                 && !matches!(
@@ -2748,6 +2748,7 @@ mod tests {
                     Target::KeyLockOrSync { .. }
                         | Target::KeySyncOff { .. }
                         | Target::SweepFx { .. }
+                        | Target::XfAssign { .. }
                 )
         });
         m

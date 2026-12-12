@@ -1518,7 +1518,9 @@ impl Pretend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mapping::{builtin_preset, sc_live_4_preset_13, MidiEngine, MidiOut};
+    use crate::mapping::{
+        builtin_preset, sc_live_4_preset_13, sc_live_4_preset_15, MidiEngine, MidiOut,
+    };
     use crate::model::{Action, RoomState};
     use crate::render::LocalParams;
 
@@ -1838,8 +1840,7 @@ mod tests {
     fn sc_live_4_checked() -> Mapping {
         let mut m = sc_live_4_preset_13();
         m.bindings.extend(
-            builtin_preset("SC LIVE 4")
-                .unwrap()
+            sc_live_4_preset_15()
                 .bindings
                 .into_iter()
                 .filter(|b| !b.layered && b.target.deck().is_some_and(|d| d >= 2))
