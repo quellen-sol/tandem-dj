@@ -227,9 +227,10 @@ pub enum OverList {
 }
 
 /// Why a crate's tracks can't be reordered by hand as they're shown, if
-/// they can't: sorted by a column, or searched, the rows aren't in the
-/// crate's own order, so a move between two of them means nothing there.
-pub fn reorder_off(sort: Option<LibrarySort>, search: &str) -> Option<String> {
+/// they can't: sorted by a column, searched or filtered, the rows aren't
+/// the crate's own order (or not all of it), so a move between two of them
+/// means nothing there.
+pub fn reorder_off(sort: Option<LibrarySort>, search: &str, filtered: bool) -> Option<String> {
     let heading = sort.map(|s| match s.column {
         tandem_core::config::SortColumn::Title => "TITLE",
         tandem_core::config::SortColumn::Artist => "ARTIST",
@@ -237,16 +238,33 @@ pub fn reorder_off(sort: Option<LibrarySort>, search: &str) -> Option<String> {
         tandem_core::config::SortColumn::Key => "KEY",
         tandem_core::config::SortColumn::Time => "TIME",
     });
-    match (heading, search.trim().is_empty()) {
-        (None, true) => None,
-        (Some(h), true) => Some(format!(
-            "Can't reorder while sorted by {h} (click {h} until its arrow goes)"
-        )),
-        (None, false) => Some("Can't reorder while searching (clear the search)".into()),
-        (Some(h), false) => Some(format!(
-            "Can't reorder while sorted and searching (click {h} until its arrow goes, and clear the search)"
-        )),
+    let mut why = Vec::new();
+    let mut fix = Vec::new();
+    if let Some(h) = heading {
+        why.push(format!("sorted by {h}"));
+        fix.push(format!("click {h} until its arrow goes"));
     }
+    if !search.trim().is_empty() {
+        why.push("searching".to_string());
+        fix.push("clear the search".to_string());
+    }
+    if filtered {
+        why.push("filtered".to_string());
+        fix.push("clear the filter".to_string());
+    }
+    // "a", "a and b", "a, b and c".
+    let list = |items: &[String], and: &str| match items {
+        [] => String::new(),
+        [a] => a.clone(),
+        [rest @ .., last] => format!("{}{and}{last}", rest.join(", ")),
+    };
+    (!why.is_empty()).then(|| {
+        format!(
+            "Can't reorder while {} ({})",
+            list(&why, " and "),
+            list(&fix, ", and ")
+        )
+    })
 }
 
 /// The row a track moved from row `from` to gap `gap` (0 is above the

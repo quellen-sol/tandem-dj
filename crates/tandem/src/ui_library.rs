@@ -1018,7 +1018,7 @@ impl TandemApp {
         // it: only in the crate's own order (not sorted or searched).
         let carried =
             egui::DragAndDrop::payload::<DragTracks>(ui.ctx()).filter(|d| moves_within(&src, d));
-        let off = reorder_off(sort, &self.ui.search);
+        let off = reorder_off(sort, &self.ui.search, self.ui.filter.on.is_on());
         let mut over_list = None;
         let mut reorder: Option<(PathBuf, Option<PathBuf>, usize)> = None;
         let lib = self.library.clone();
@@ -1867,12 +1867,16 @@ mod tests {
     }
 
     #[test]
-    fn a_crate_sorted_or_searched_cant_be_reordered_and_says_why() {
+    fn a_crate_sorted_searched_or_filtered_cant_be_reordered_and_says_why() {
         let sorted = Some(LibrarySort {
             column: SortColumn::Bpm,
             descending: false,
         });
-        for off in [reorder_off(sorted, ""), reorder_off(None, "daft")] {
+        for off in [
+            reorder_off(sorted, "", false),
+            reorder_off(None, "daft", false),
+            reorder_off(None, "", true),
+        ] {
             let why = off.clone().unwrap();
             let mut l = CrateList::new(4, off);
             l.drag(
@@ -1941,24 +1945,33 @@ mod tests {
     }
 
     #[test]
-    fn the_reason_names_the_sort_and_the_search() {
+    fn the_reason_names_the_sort_the_search_and_the_filter() {
         let by = |column| {
             Some(LibrarySort {
                 column,
                 descending: true,
             })
         };
-        assert_eq!(reorder_off(None, ""), None);
-        assert_eq!(reorder_off(None, "  "), None);
-        let sorted = reorder_off(by(SortColumn::Key), "").unwrap();
+        assert_eq!(reorder_off(None, "", false), None);
+        assert_eq!(reorder_off(None, "  ", false), None);
+        let sorted = reorder_off(by(SortColumn::Key), "", false).unwrap();
         assert!(
             sorted.contains("sorted by KEY") && sorted.contains("click KEY"),
             "{sorted}"
         );
-        let searched = reorder_off(None, "daft").unwrap();
+        let searched = reorder_off(None, "daft", false).unwrap();
         assert!(searched.contains("searching"), "{searched}");
-        let both = reorder_off(by(SortColumn::Title), "daft").unwrap();
+        let both = reorder_off(by(SortColumn::Title), "daft", false).unwrap();
         assert!(both.contains("TITLE") && both.contains("search"), "{both}");
+        // The library's filter on: the list may be missing tracks.
+        assert_eq!(
+            reorder_off(None, "", true).unwrap(),
+            "Can't reorder while filtered (clear the filter)"
+        );
+        assert_eq!(
+            reorder_off(by(SortColumn::Bpm), "daft", true).unwrap(),
+            "Can't reorder while sorted by BPM, searching and filtered (click BPM until its arrow goes, clear the search, and clear the filter)"
+        );
     }
 
     #[test]
@@ -2002,7 +2015,7 @@ mod tests {
     #[test]
     fn the_label_by_the_pointer_says_it_moves_or_why_not() {
         let d = DragTracks::row(PathBuf::from("a.mp3"), "Track A".into(), "mine:1".into());
-        let why = reorder_off(None, "daft").unwrap();
+        let why = reorder_off(None, "daft", false).unwrap();
         let ctx = egui::Context::default();
         let label = |over: Option<OverList>| {
             let out = ctx.run(egui::RawInput::default(), |ctx| {

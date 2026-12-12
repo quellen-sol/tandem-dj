@@ -27,7 +27,7 @@ impl Camelot {
             return None;
         }
         let rank = keys::camelot_rank(key);
-        Some(Self::new(rank / 2 + 1, rank % 2 == 0))
+        Some(Self::new(rank / 2 + 1, rank.is_multiple_of(2)))
     }
 
     pub fn letter(self) -> char {
