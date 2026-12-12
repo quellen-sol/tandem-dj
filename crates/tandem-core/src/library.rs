@@ -19,6 +19,7 @@ use crate::serato::{self, SeratoCrate};
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -624,15 +625,15 @@ impl Library {
         }
         let mut kept = false;
         if let Some(&g) = self.user_grids.get(&was) {
-            if !self.user_grids.contains_key(&id) {
-                self.user_grids.insert(id, g);
+            if let Entry::Vacant(e) = self.user_grids.entry(id) {
+                e.insert(g);
                 self.grids_file.dirty = true;
                 kept = true;
             }
         }
         if let Some(&c) = self.hot_cues.get(&was) {
-            if !self.hot_cues.contains_key(&id) {
-                self.hot_cues.insert(id, c);
+            if let Entry::Vacant(e) = self.hot_cues.entry(id) {
+                e.insert(c);
                 self.cues_file.dirty = true;
                 kept = true;
             }
