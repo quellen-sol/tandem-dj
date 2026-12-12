@@ -14,6 +14,7 @@ mod ui_drop_match;
 mod ui_jog_check;
 mod ui_library;
 mod ui_meters;
+mod ui_record;
 mod ui_wizard;
 
 use eframe::egui;

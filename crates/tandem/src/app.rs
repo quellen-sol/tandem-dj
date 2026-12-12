@@ -16,6 +16,7 @@ use tandem_core::mapping::{ControllerCard, MidiOut};
 use tandem_core::meter::LevelMeters;
 use tandem_core::model::{deck_letter, Action, RoomState, TrackId, XfCurve, DECKS};
 use tandem_core::protocol::{RoomCrate, TrackInfo, ROOM_CRATE_MAX};
+use tandem_core::record::Recorder;
 use tandem_core::render::LocalParams;
 use tandem_core::serato::SeratoCrate;
 use tandem_core::session::{RoleView, Session, SessionHandle, SessionView};
@@ -530,6 +531,10 @@ pub struct TandemApp {
     /// The broadcast window's: the same levels, a broadcast delay later.
     pub(crate) bcast_meter_view: MeterView,
     meter_history: MeterHistory,
+    /// The recording REC started, until its file is finished.
+    pub(crate) recorder: Option<Recorder>,
+    /// The last recording's file, for the button that shows it.
+    pub(crate) last_recording: Option<PathBuf>,
 }
 
 impl TandemApp {
@@ -596,7 +601,7 @@ impl TandemApp {
             .first()
             .map(|f| Source::Folder(f.clone()))
             .unwrap_or(Source::Shared);
-        let ui = UiState {
+        let mut ui = UiState {
             source,
             search: String::new(),
             sel_index: 0,
@@ -639,6 +644,19 @@ impl TandemApp {
             fx_strip: crate::ui_decks::FxStrip::Open,
         };
         let local_edit = settings.local;
+        // A recording Tandem didn't get to finish (a crash): its header is
+        // put right, and the DJ hears where it is.
+        let recovered = tandem_core::record::recover(&paths.recording_marker);
+        let last_recording = recovered.last().cloned();
+        if let Some(f) = &last_recording {
+            ui.toast = Some((
+                format!(
+                    "Tandem closed while recording. The recording is saved up to then: {}",
+                    f.display()
+                ),
+                Instant::now(),
+            ));
+        }
         Self {
             dev,
             paths,
@@ -661,6 +679,8 @@ impl TandemApp {
             meter_view: MeterView::default(),
             bcast_meter_view: MeterView::default(),
             meter_history: MeterHistory::default(),
+            recorder: None,
+            last_recording,
         }
     }
 
@@ -1423,6 +1443,9 @@ impl eframe::App for TandemApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.finish_recording_now();
+        }
         self.pace_frames(ctx);
         self.fit_window(ctx);
         if self.settings.terms_accepted < tandem_core::terms::TERMS_VERSION
@@ -1448,6 +1471,7 @@ impl eframe::App for TandemApp {
         self.follow_role(&view);
         self.follow_four_decks(&view.room);
         self.take_levels();
+        self.follow_recorder();
         self.handle_midi_queue(&view);
         self.follow_live_lists(&view);
         self.report_resync();

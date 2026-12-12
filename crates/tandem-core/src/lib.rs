@@ -13,6 +13,8 @@
 //! * [`fx`] — effects (echo, reverb, phaser) after each deck's fader.
 //! * [`sweep`] — sweep FX (echo, noise, wash out) on the filter knobs.
 //! * [`meter`] — channel and master level meters, measured by the live lane.
+//! * [`record`] — recording the set to a WAV file, a broadcast delay behind
+//!   the room like the broadcast lane.
 //! * [`spin`] — a record let go mid-spin running on and slowing down.
 //! * [`grid`] — beatgrids: markers, bars, and the edits a DJ can make.
 //! * [`drop_match`] — the Drop Matcher: when to start a track so two
@@ -42,6 +44,7 @@ pub mod meter;
 pub mod model;
 pub mod net;
 pub mod protocol;
+pub mod record;
 pub mod render;
 pub mod selftest;
 pub mod serato;

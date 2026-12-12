@@ -56,10 +56,10 @@ const FOUR_ROW_MIN_H: f32 = FOUR_ROW_H - 2.0 * (OVERVIEW_H - OVERVIEW_MIN_H) - 2
 /// Between the controls and the waveforms.
 const WAVE_GAP: f32 = 6.0;
 /// The top bar shows the room's address and clock spread from this width.
-const TOP_BAR_FULL_W: f32 = 1300.0;
+const TOP_BAR_FULL_W: f32 = 1360.0;
 /// Below this width the Drop Matcher's toggle says just "Drop", so a room's
 /// status still fits beside the buttons on the smallest window.
-const TOP_BAR_SHORT_W: f32 = 1100.0;
+const TOP_BAR_SHORT_W: f32 = 1160.0;
 /// Scrolling waveform heights, two decks then four: the most they grow to,
 /// what the library leaves room for, and the least they ever get (the
 /// controls above them scroll instead).
@@ -433,6 +433,7 @@ impl TandemApp {
                     if ui.button("⚙ Settings").clicked() {
                         self.ui.show_settings = !self.ui.show_settings;
                     }
+                    self.rec_button(ui);
                     if ui.button("Terms").clicked() {
                         self.ui.show_terms = true;
                     }
