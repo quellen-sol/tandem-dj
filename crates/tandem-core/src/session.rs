@@ -16,7 +16,7 @@ use crate::grid::BeatGrid;
 use crate::library::{self, LibTrack, Library};
 use crate::meter::LevelMeters;
 pub use crate::model::deck_letter;
-use crate::model::{Action, DeckState, Event, RoomState, Timeline, TrackId, DECKS};
+use crate::model::{Action, DeckState, Event, RoomState, Timeline, TrackId, DECKS, HOT_CUES};
 use crate::net::{PeerConn, RoomAddr};
 use crate::protocol::{CutOff, Msg, PeerInfo, RoomCrate, ShareOffer, TrackInfo, ROOM_CRATE_MAX};
 use crate::render::{AudioSnapshot, LocalParams};
@@ -584,11 +584,19 @@ pub struct Session {
     /// dropped by a partner's earlier move arriving late: (time, seq, deck,
     /// the track it should have then).
     my_loads: Vec<(i64, u64, usize, Option<TrackId>)>,
-    /// Each deck's track and hot cues as last seen (None: take them as
-    /// they are next time, after a load), to save a deck's hot cues
+    /// Each deck as [`Session::watch_decks`] last saw it (None: after a
+    /// load, so all it shows is new), to save its hot cues and edited grid
     /// whenever they change.
-    cues_seen: [Option<(Option<TrackId>, library::HotCues)>; DECKS],
+    deck_seen: [Option<DeckSeen>; DECKS],
     weak: Weak<Mutex<Session>>,
+}
+
+/// A deck as [`Session::watch_decks`] last saw it.
+#[derive(Clone, Copy)]
+struct DeckSeen {
+    track: Option<TrackId>,
+    hot_cues: library::HotCues,
+    grid: Option<BeatGrid>,
 }
 
 const MAX_CONCURRENT_FETCHES: usize = 2;
@@ -688,7 +696,7 @@ impl Session {
                 relocks: Vec::new(),
                 notices: Vec::new(),
                 my_loads: Vec::new(),
-                cues_seen: [None; DECKS],
+                deck_seen: [None; DECKS],
                 weak: weak.clone(),
             })
         });
@@ -699,7 +707,17 @@ impl Session {
             .spawn(move || loop {
                 std::thread::sleep(Duration::from_millis(200));
                 let Some(h) = weak.upgrade() else { break };
-                h.lock().maintenance();
+                let lib = {
+                    let mut s = h.lock();
+                    s.maintenance();
+                    s.library.clone()
+                };
+                drop(h);
+                // Written outside the session's lock: a write waits for the
+                // disk, and MIDI and the screen shouldn't.
+                let mut lib = lib.lock();
+                lib.save_grids();
+                lib.save_hot_cues();
             })
             .expect("spawn maintenance thread");
         handle
@@ -830,29 +848,39 @@ impl Session {
         load_action(deck, info, library::saved_hot_cues(&self.library, info.id))
     }
 
-    /// Save a deck's hot cues for its track whenever they change, whoever
-    /// changed them. A load (any booth's) only sets what's seen: hot cues a
-    /// track arrives with from another booth aren't saved until somebody
-    /// changes them. A broadcaster saves nothing.
-    fn watch_hot_cues(&mut self) {
+    /// Save what each deck shows for its track whenever it changes, whoever
+    /// changed it and however it got here (a move, a load, a resync after
+    /// joining or a cut): its hot cues, each one that changed (after a
+    /// load, each one it brought), and its beatgrid when that's an edit.
+    /// Only a reset forgets an edited grid (`SetGrid`, in `after_event`): a
+    /// partner's load without an edit leaves this booth's. A broadcaster
+    /// saves nothing.
+    fn watch_decks(&mut self) {
         if self.is_broadcaster() {
             return;
         }
         let room = self.timeline.latest();
         for (d, st) in room.decks.iter().enumerate() {
-            let now = (st.track, st.hot_cues);
-            if let (Some(id), Some((was, cues))) = (st.track, self.cues_seen[d]) {
-                if was == Some(id) && cues != st.hot_cues {
-                    library::save_hot_cues(&self.library, id, st.hot_cues);
-                }
+            let now = DeckSeen {
+                track: st.track,
+                hot_cues: st.hot_cues,
+                grid: st.grid,
+            };
+            let before = self.deck_seen[d].filter(|b| b.track == st.track);
+            self.deck_seen[d] = Some(now);
+            let Some(id) = st.track else { continue };
+            let was = before.map_or([None; HOT_CUES], |b| b.hot_cues);
+            library::note_hot_cues(&self.library, id, &was, &st.hot_cues);
+            let edited = st.grid.filter(|g| g.edited);
+            if edited.is_some() && before.is_none_or(|b| b.grid != edited) {
+                self.remember_grid(id, edited);
             }
-            self.cues_seen[d] = Some(now);
         }
     }
 
     /// Swap a fresh snapshot in for the audio threads.
     pub fn publish(&mut self) {
-        self.watch_hot_cues();
+        self.watch_decks();
         let tracks = self
             .tracks
             .values()
@@ -1143,7 +1171,7 @@ impl Session {
     fn after_event(&mut self, ev: &Event) {
         match &ev.action {
             Action::Load { deck, track, .. } => {
-                if let Some(seen) = self.cues_seen.get_mut(*deck as usize) {
+                if let Some(seen) = self.deck_seen.get_mut(*deck as usize) {
                     *seen = None;
                 }
                 if let Some(from) = self.track_from.get_mut(track).filter(|f| **f == 0) {
@@ -3503,11 +3531,6 @@ impl Session {
         let base = self.held.as_ref().unwrap_or(&self.timeline).base_time();
         self.my_loads.retain(|l| l.0 >= base);
         self.follow_grid_tempos(now);
-        {
-            let mut lib = self.library.lock();
-            lib.save_grids();
-            lib.save_hot_cues();
-        }
         self.drop_failed_pending_loads();
 
         if matches!(self.role, Role::Host { .. })
@@ -4064,8 +4087,8 @@ mod tests {
 
     /// A deck's hot cues are saved for its track whenever they change, and
     /// come back with it on the next load, in the `Load` event. Another
-    /// booth's hot cues arriving with its load aren't saved until somebody
-    /// changes them.
+    /// booth's hot cues arriving with its load are kept too, in the slots
+    /// they're in, beside this booth's own.
     #[test]
     fn hot_cues_are_saved_with_the_track_and_come_back_on_load() {
         let root = std::env::temp_dir().join(format!("tandem-cues-{}", fastrand::u64(..)));
@@ -4108,7 +4131,7 @@ mod tests {
             let first = &s.timeline.events()[0].action;
             assert!(matches!(first, Action::Load { hot_cues: None, .. }));
 
-            // Another DJ loads it with their own hot cues: nothing saved.
+            // Another DJ loads it with their own hot cues: kept too.
             let mut theirs = none;
             theirs[2] = Some(50.0);
             let ev = Event {
@@ -4129,18 +4152,23 @@ mod tests {
             s.after_event(&ev);
             s.publish();
             assert_eq!(s.latest().decks[2].hot_cues, theirs);
-            assert_eq!(saved(x.id), Some(ten));
-            // The next change on that deck saves its whole set.
+            let mut both = ten;
+            both[2] = Some(50.0);
+            assert_eq!(saved(x.id), Some(both));
+            // A change on that deck changes that hot cue.
             s.act(set(2, 1, 60.0));
-            let mut both = theirs;
             both[1] = Some(60.0);
             assert_eq!(saved(x.id), Some(both));
-            // Clearing them all forgets the track.
+            // Clearing theirs leaves this booth's.
             s.act(Action::ClearHotCue { deck: 2, slot: 1 });
             s.act(Action::ClearHotCue { deck: 2, slot: 2 });
+            assert_eq!(saved(x.id), Some(ten));
+            // Clearing them all forgets the track.
+            s.act(Action::ClearHotCue { deck: 1, slot: 0 });
             assert_eq!(saved(x.id), None);
             s.act(set(2, 4, 33.0));
             s.maintenance();
+            lib.lock().save_hot_cues();
         }
         // On disk, beside the library cache.
         let paths = Paths::under(&root);
@@ -4154,6 +4182,145 @@ mod tests {
             library::saved_hot_cues(&again, TrackId([1; 32])),
             Some(want)
         );
+        drop(h);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What reaches a deck from another booth is kept here too: the hot
+    /// cues and the edited beatgrid a partner's load brings, and those a
+    /// resync brings (joining a room, or a room remade after a cut).
+    #[test]
+    fn hot_cues_and_edited_grids_that_arrive_are_saved() {
+        let root = std::env::temp_dir().join(format!("tandem-arrive-{}", fastrand::u64(..)));
+        let h = solo(&root);
+        let lib = h.lock().library.clone();
+        let none = [None; crate::model::HOT_CUES];
+        let (x, y) = (TrackId([1; 32]), TrackId([2; 32]));
+        let edited = BeatGrid::new(0.5, 120.0).unwrap().set_marker(30.0).unwrap();
+        let mut theirs = none;
+        theirs[2] = Some(50.0);
+        let load = |time, seq, deck, track, cues: library::HotCues| Event {
+            time,
+            origin: 99,
+            seq,
+            action: Action::Load {
+                deck,
+                track,
+                duration: 200.0,
+                cue: 0.0,
+                grid: Some(Box::new(edited)),
+                key: -1,
+                hot_cues: Some(Box::new(cues)),
+            },
+        };
+        {
+            let mut s = h.lock();
+            let now = s.now();
+            s.on_control_msg(
+                0,
+                Msg::Event {
+                    ev: load(now, 1, 1, x, theirs),
+                },
+            );
+            assert_eq!(s.latest().decks[1].hot_cues, theirs);
+            assert_eq!(library::saved_hot_cues(&lib, x), Some(theirs));
+            assert_eq!(library::user_grid(&lib, x), Some(edited));
+
+            let mut more = none;
+            more[0] = Some(8.0);
+            let mut tl = Timeline::new(now - 1_000_000);
+            tl.insert(load(now - 500_000, 1, 3, y, more));
+            s.on_control_msg(0, Msg::Resync { timeline: tl });
+            assert_eq!(s.latest().decks[3].track, Some(y));
+            assert_eq!(library::saved_hot_cues(&lib, y), Some(more));
+            assert_eq!(library::user_grid(&lib, y), Some(edited));
+            lib.lock().save_cache();
+        }
+        let paths = Paths::under(&root);
+        let again = Arc::new(Mutex::new(Library::new(
+            paths.shared_dir.clone(),
+            paths.library_cache.clone(),
+        )));
+        assert_eq!(library::saved_hot_cues(&again, x), Some(theirs));
+        assert_eq!(library::user_grid(&again, y), Some(edited));
+        drop(h);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A partner loading one of your tracks without your hot cues, then
+    /// setting or clearing one, changes only that hot cue in what you
+    /// saved: the others you set are still there.
+    #[test]
+    fn a_partners_hot_cue_changes_only_that_one() {
+        let root = std::env::temp_dir().join(format!("tandem-partner-cue-{}", fastrand::u64(..)));
+        let h = solo(&root);
+        let lib = h.lock().library.clone();
+        let none = [None; crate::model::HOT_CUES];
+        {
+            let mut s = h.lock();
+            let x = info_of(1, BeatGrid::new(0.1, 120.0));
+            s.track_meta.insert(x.id, x.clone());
+            s.load_known(0, x.id);
+            s.act(Action::SetHotCue {
+                deck: 0,
+                track: x.id,
+                slot: 0,
+                pos: 10.0,
+            });
+            s.act(Action::SetHotCue {
+                deck: 0,
+                track: x.id,
+                slot: 5,
+                pos: 90.0,
+            });
+            let mut mine = none;
+            mine[0] = Some(10.0);
+            mine[5] = Some(90.0);
+            assert_eq!(library::saved_hot_cues(&lib, x.id), Some(mine));
+
+            let now = s.now();
+            let theirs = |seq, action| Msg::Event {
+                ev: Event {
+                    time: now + seq as i64,
+                    origin: 99,
+                    seq,
+                    action,
+                },
+            };
+            s.on_control_msg(
+                0,
+                theirs(
+                    1,
+                    Action::Load {
+                        deck: 1,
+                        track: x.id,
+                        duration: x.duration,
+                        cue: 0.0,
+                        grid: None,
+                        key: -1,
+                        hot_cues: None,
+                    },
+                ),
+            );
+            assert_eq!(s.latest().decks[1].hot_cues, none);
+            s.on_control_msg(
+                0,
+                theirs(
+                    2,
+                    Action::SetHotCue {
+                        deck: 1,
+                        track: x.id,
+                        slot: 1,
+                        pos: 60.0,
+                    },
+                ),
+            );
+            let mut both = mine;
+            both[1] = Some(60.0);
+            assert_eq!(library::saved_hot_cues(&lib, x.id), Some(both));
+            s.on_control_msg(0, theirs(3, Action::ClearHotCue { deck: 1, slot: 1 }));
+            assert_eq!(library::saved_hot_cues(&lib, x.id), Some(mine));
+        }
         drop(h);
         let _ = std::fs::remove_dir_all(&root);
     }

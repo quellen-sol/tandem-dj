@@ -17,9 +17,10 @@ use crate::model::{TrackId, HOT_CUES};
 use crate::protocol::TrackInfo;
 use crate::serato::{self, SeratoCrate};
 use parking_lot::Mutex;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -76,6 +77,21 @@ struct CacheEntry {
     /// Which version of key detection produced `key`.
     #[serde(default)]
     key_version: u32,
+    /// The content hash this file had before it last changed, when it's
+    /// still the same length (its tags rewritten, by Serato say): the hot
+    /// cues and edited grid saved under that hash follow it once it's
+    /// hashed again ([`Library::record_hash`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    was: Option<TrackId>,
+}
+
+impl CacheEntry {
+    /// The hash a changed file now at this path had before, if `self` (the
+    /// entry before the change) is the same length as the file now is.
+    fn before(&self, duration: f64) -> Option<TrackId> {
+        let same = (self.duration - duration).abs() < 0.5;
+        same.then_some(self.id.or(self.was)).flatten()
+    }
 }
 
 /// Bump when key detection improves: cached keys from older versions are redone.
@@ -320,16 +336,16 @@ pub struct Library {
     title_first_dirs: HashSet<PathBuf>,
     /// Beatgrids edited by hand, by content hash.
     user_grids: HashMap<TrackId, BeatGrid>,
-    grids_path: PathBuf,
-    grids_dirty: bool,
-    /// Every track's hot cues, as last set on a deck in this booth, by
+    grids_file: OwnFile,
+    /// Every track's hot cues, as last seen on a deck in this booth, by
     /// content hash.
     hot_cues: HashMap<TrackId, HotCues>,
-    cues_path: PathBuf,
-    cues_dirty: bool,
+    cues_file: OwnFile,
     /// The DJ's own crates, in the order they were made.
     pub my_crates: Vec<MyCrate>,
     crates_path: PathBuf,
+    /// `crates.json` couldn't be read nor put aside: it's not written over.
+    crates_stuck: bool,
     resyncing: Option<Resyncing>,
     /// The last resync, once it finished, for the UI to report.
     pub resynced: Option<Resynced>,
@@ -346,6 +362,118 @@ pub struct Analyzing {
     /// Cancelled ([`cancel_analysis`]): the workers stop after the tracks
     /// they're on, and `analyzing` clears when they have.
     pub stopping: bool,
+}
+
+/// A file of the DJ's own edits (hot cues, edited beatgrids): written when
+/// they change, and again until that works.
+struct OwnFile {
+    path: PathBuf,
+    /// What it should hold has changed since it was last written.
+    dirty: bool,
+    /// The last write failed (said once in the log, not every time).
+    failing: bool,
+    /// It couldn't be read nor put aside, so it's never written over.
+    stuck: bool,
+}
+
+impl OwnFile {
+    fn open<T: DeserializeOwned + Default>(path: PathBuf, what: &str) -> (Self, T) {
+        let (value, stuck) = match read_own(&path, what) {
+            Ok(v) => (v, false),
+            Err(()) => (T::default(), true),
+        };
+        let file = Self {
+            path,
+            dirty: false,
+            failing: false,
+            stuck,
+        };
+        (file, value)
+    }
+
+    /// Write it if it changed. One that fails stays changed, so the next
+    /// call tries again.
+    fn save(&mut self, what: &str, bytes: impl FnOnce() -> serde_json::Result<Vec<u8>>) {
+        if !self.dirty || self.stuck {
+            return;
+        }
+        let res = bytes()
+            .map_err(std::io::Error::other)
+            .and_then(|b| write_whole(&self.path, &b));
+        match res {
+            Ok(()) => {
+                if self.failing {
+                    log::info!("Saved {what} after all");
+                }
+                self.dirty = false;
+                self.failing = false;
+            }
+            Err(e) if !self.failing => {
+                log::error!("Couldn't save {what} (trying again): {e}");
+                self.failing = true;
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Write a file whole or not at all: into a temporary file beside it, on
+/// the disk (not just in Windows' cache, so a power cut can't leave it
+/// empty), then renamed over it.
+fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)
+}
+
+/// Read one of the files the DJ's own work is kept in (hot cues, edited
+/// grids, crates); none there yet is empty. One that can't be read or
+/// understood is never written over: it's put aside, as
+/// `hotcues.unreadable-<time>.json` say, with what it held, and a new one
+/// is started. `Err` if it couldn't even be put aside: then nothing may be
+/// written over it until Tandem starts again.
+fn read_own<T: DeserializeOwned + Default>(path: &Path, what: &str) -> Result<T, ()> {
+    let err = match std::fs::read(path) {
+        Ok(b) => match serde_json::from_slice(&b) {
+            Ok(v) => return Ok(v),
+            Err(e) => e.to_string(),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => e.to_string(),
+    };
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let secs = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let aside = (1..)
+        .map(|n| match n {
+            1 => format!("{stem}.unreadable-{secs}.json"),
+            n => format!("{stem}.unreadable-{secs} ({n}).json"),
+        })
+        .map(|name| path.with_file_name(name))
+        .find(|p| !p.exists())
+        .expect("a free name");
+    match std::fs::rename(path, &aside) {
+        Ok(()) => {
+            log::error!(
+                "Couldn't read your {what} ({}: {err}). It's kept as {}, and a new one is started.",
+                path.display(),
+                aside.display()
+            );
+            Ok(T::default())
+        }
+        Err(e) => {
+            log::error!(
+                "Couldn't read your {what} ({}: {err}), nor put it aside ({e}): \
+                 it won't be saved over until Tandem is started again.",
+                path.display()
+            );
+            Err(())
+        }
+    }
 }
 
 pub const KEY_SHARED: &str = "shared";
@@ -378,29 +506,16 @@ impl Library {
             e.grid = None;
             e.analyzed = false;
         }
-        let grids_path = cache_path.with_file_name("beatgrids.json");
-        let user_grids = match std::fs::read(&grids_path) {
-            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
-                log::error!("Couldn't read {}: {e}", grids_path.display());
-                HashMap::new()
-            }),
-            Err(_) => HashMap::new(),
-        };
-        let cues_path = cache_path.with_file_name("hotcues.json");
-        let hot_cues = match std::fs::read(&cues_path) {
-            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
-                log::error!("Couldn't read {}: {e}", cues_path.display());
-                HashMap::new()
-            }),
-            Err(_) => HashMap::new(),
-        };
+        let (grids_file, user_grids) = OwnFile::open(
+            cache_path.with_file_name("beatgrids.json"),
+            "edited beatgrids",
+        );
+        let (cues_file, hot_cues) =
+            OwnFile::open(cache_path.with_file_name("hotcues.json"), "hot cues");
         let crates_path = cache_path.with_file_name("crates.json");
-        let my_crates = match std::fs::read(&crates_path) {
-            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
-                log::error!("Couldn't read {}: {e}", crates_path.display());
-                Vec::new()
-            }),
-            Err(_) => Vec::new(),
+        let (my_crates, crates_stuck) = match read_own(&crates_path, "crates") {
+            Ok(c) => (c, false),
+            Err(()) => (Vec::new(), true),
         };
         Self {
             folders: Vec::new(),
@@ -414,13 +529,12 @@ impl Library {
             analyzing: None,
             title_first_dirs: Default::default(),
             user_grids,
-            grids_path,
-            grids_dirty: false,
+            grids_file,
             hot_cues,
-            cues_path,
-            cues_dirty: false,
+            cues_file,
             my_crates,
             crates_path,
+            crates_stuck,
             resyncing: None,
             resynced: None,
         }
@@ -428,13 +542,12 @@ impl Library {
 
     /// Write the DJ's crates to disk (after every change: it's small).
     fn save_crates(&self) {
+        if self.crates_stuck {
+            return;
+        }
         let res = serde_json::to_vec_pretty(&self.my_crates)
             .map_err(std::io::Error::other)
-            .and_then(|bytes| {
-                let tmp = self.crates_path.with_extension("tmp");
-                std::fs::write(&tmp, bytes)?;
-                std::fs::rename(&tmp, &self.crates_path)
-            });
+            .and_then(|bytes| write_whole(&self.crates_path, &bytes));
         if let Err(e) = res {
             log::error!("Couldn't save your crates: {e}");
         }
@@ -476,39 +589,55 @@ impl Library {
         self.resynced = Some(done);
     }
 
-    /// Write edited beatgrids to disk, if any changed.
+    /// Write edited beatgrids to disk, if any changed (or the last try
+    /// failed).
     pub fn save_grids(&mut self) {
-        if !self.grids_dirty {
-            return;
-        }
-        self.grids_dirty = false;
-        let res = serde_json::to_vec(&self.user_grids)
-            .map_err(std::io::Error::other)
-            .and_then(|bytes| {
-                let tmp = self.grids_path.with_extension("tmp");
-                std::fs::write(&tmp, bytes)?;
-                std::fs::rename(&tmp, &self.grids_path)
-            });
-        if let Err(e) = res {
-            log::error!("Couldn't save edited beatgrids: {e}");
-        }
+        let grids = &self.user_grids;
+        self.grids_file
+            .save("edited beatgrids", || serde_json::to_vec(grids));
     }
 
-    /// Write saved hot cues to disk, if any changed.
+    /// Write saved hot cues to disk, if any changed (or the last try
+    /// failed).
     pub fn save_hot_cues(&mut self) {
-        if !self.cues_dirty {
+        let cues = &self.hot_cues;
+        self.cues_file.save("hot cues", || serde_json::to_vec(cues));
+    }
+
+    fn put_hot_cues(&mut self, id: TrackId, cues: HotCues) {
+        let changed = if cues.iter().all(|c| c.is_none()) {
+            self.hot_cues.remove(&id).is_some()
+        } else {
+            self.hot_cues.insert(id, cues) != Some(cues)
+        };
+        self.cues_file.dirty |= changed;
+    }
+
+    /// A changed file (its tags rewritten, the same length) was hashed as
+    /// `id`, and was `was` before: the hot cues and edited grid saved for
+    /// `was` are kept for `id` too, unless it has its own. Those under
+    /// `was` stay, for any other copy of the file as it was.
+    fn follow_retag(&mut self, was: TrackId, id: TrackId) {
+        if was == id {
             return;
         }
-        self.cues_dirty = false;
-        let res = serde_json::to_vec(&self.hot_cues)
-            .map_err(std::io::Error::other)
-            .and_then(|bytes| {
-                let tmp = self.cues_path.with_extension("tmp");
-                std::fs::write(&tmp, bytes)?;
-                std::fs::rename(&tmp, &self.cues_path)
-            });
-        if let Err(e) = res {
-            log::error!("Couldn't save hot cues: {e}");
+        let mut kept = false;
+        if let Some(&g) = self.user_grids.get(&was) {
+            if !self.user_grids.contains_key(&id) {
+                self.user_grids.insert(id, g);
+                self.grids_file.dirty = true;
+                kept = true;
+            }
+        }
+        if let Some(&c) = self.hot_cues.get(&was) {
+            if !self.hot_cues.contains_key(&id) {
+                self.hot_cues.insert(id, c);
+                self.cues_file.dirty = true;
+                kept = true;
+            }
+        }
+        if kept {
+            log::info!("A track's tags changed: its hot cues and edited grid went with it");
         }
     }
 
@@ -557,10 +686,14 @@ impl Library {
             return;
         };
         let key = path.to_string_lossy().to_string();
-        match self.cache.get_mut(&key) {
-            Some(e) if e.size == size && e.mtime == mtime => e.id = Some(id),
-            _ => {
+        let was = match self.cache.get_mut(&key) {
+            Some(e) if e.size == size && e.mtime == mtime => {
+                e.id = Some(id);
+                e.was.take()
+            }
+            old => {
                 let (title, artist, bpm, duration) = read_tags(path);
+                let was = old.and_then(|e| e.before(duration));
                 self.cache.insert(
                     key,
                     CacheEntry {
@@ -577,9 +710,14 @@ impl Library {
                         key: None,
                         key_done: false,
                         key_version: 0,
+                        was: None,
                     },
                 );
+                was
             }
+        };
+        if let Some(was) = was {
+            self.follow_retag(was, id);
         }
         self.index(&[LibTrack {
             path: path.to_path_buf(),
@@ -939,6 +1077,8 @@ fn list_track(lib: &Arc<Mutex<Library>>, path: PathBuf) -> Option<LibTrack> {
         Some(e) => e,
         None => {
             let (title, artist, bpm, duration) = read_tags(&path);
+            let key = path.to_string_lossy().to_string();
+            let mut l = lib.lock();
             let e = CacheEntry {
                 size,
                 mtime,
@@ -953,10 +1093,9 @@ fn list_track(lib: &Arc<Mutex<Library>>, path: PathBuf) -> Option<LibTrack> {
                 key: None,
                 key_done: false,
                 key_version: 0,
+                was: l.cache.get(&key).and_then(|e| e.before(duration)),
             };
-            let mut l = lib.lock();
-            l.cache
-                .insert(path.to_string_lossy().to_string(), e.clone());
+            l.cache.insert(key, e.clone());
             l.cache_dirty = true;
             shown_bpm = None;
             e
@@ -1050,13 +1189,27 @@ pub fn saved_hot_cues(lib: &Arc<Mutex<Library>>, id: TrackId) -> Option<HotCues>
 /// Remember a track's hot cues, as a deck now has them: all of them, so a
 /// cleared one goes too. With none set, the track's entry goes.
 pub fn save_hot_cues(lib: &Arc<Mutex<Library>>, id: TrackId, cues: HotCues) {
+    lib.lock().put_hot_cues(id, cues);
+}
+
+/// Remember the hot cues that changed on a deck, from `was` to `now`, one
+/// by one: set, moved or cleared there. Those that didn't change stay as
+/// this booth saved them, so a partner's load without your hot cues, and a
+/// hot cue they set then, never wipes the others you set. After a load,
+/// `was` is none, so every hot cue it brought is kept. With none left,
+/// the track's entry goes.
+pub fn note_hot_cues(lib: &Arc<Mutex<Library>>, id: TrackId, was: &HotCues, now: &HotCues) {
+    if was == now {
+        return;
+    }
     let mut l = lib.lock();
-    let changed = if cues.iter().all(|c| c.is_none()) {
-        l.hot_cues.remove(&id).is_some()
-    } else {
-        l.hot_cues.insert(id, cues) != Some(cues)
-    };
-    l.cues_dirty |= changed;
+    let mut cues = l.hot_cues.get(&id).copied().unwrap_or([None; HOT_CUES]);
+    for (slot, (a, b)) in cues.iter_mut().zip(was.iter().zip(now)) {
+        if a != b {
+            *slot = *b;
+        }
+    }
+    l.put_hot_cues(id, cues);
 }
 
 /// Remember a beatgrid a DJ set for a track: kept if `grid` is an edit,
@@ -1076,7 +1229,7 @@ pub fn set_user_grid(
     if !changed {
         return;
     }
-    l.grids_dirty = true;
+    l.grids_file.dirty = true;
     let Some(path) = path else { return };
     let shown = stat(path)
         .and_then(|(size, mtime)| l.cached(path, size, mtime).cloned())
@@ -1488,6 +1641,158 @@ mod tests {
         set_user_grid(&lib, id, None, BeatGrid::new(0.2, 124.0));
         lib.lock().save_cache();
         assert_eq!(user_grid(&open(), id), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A hot cues, beatgrids or crates file that can't be read is never
+    /// written over: it's put aside, with what it held, and the DJ's next
+    /// edits go into a new one.
+    #[test]
+    fn an_unreadable_file_of_edits_is_put_aside_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("tandem-unreadable-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let junk = b"{\"0101\": [1.0, nul";
+        for f in ["hotcues.json", "beatgrids.json", "crates.json"] {
+            std::fs::write(dir.join(f), junk).unwrap();
+        }
+        let open = || {
+            Arc::new(Mutex::new(Library::new(
+                dir.join("shared"),
+                dir.join("library-cache.json"),
+            )))
+        };
+        let lib = open();
+        let id = TrackId([4; 32]);
+        let mut cues = [None; HOT_CUES];
+        cues[0] = Some(12.0);
+        save_hot_cues(&lib, id, cues);
+        let edited = BeatGrid::new(0.2, 124.0).unwrap().set_marker(30.0).unwrap();
+        set_user_grid(&lib, id, None, Some(edited));
+        new_crate(&lib, "Warmup");
+        lib.lock().save_cache();
+        for f in ["hotcues", "beatgrids", "crates"] {
+            let aside: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    name.starts_with(&format!("{f}.unreadable"))
+                })
+                .collect();
+            assert_eq!(aside.len(), 1, "{f}.json put aside");
+            assert_eq!(
+                std::fs::read(aside[0].path()).unwrap(),
+                junk,
+                "{f}: as it was"
+            );
+        }
+        let again = open();
+        assert_eq!(saved_hot_cues(&again, id), Some(cues));
+        assert_eq!(user_grid(&again, id), Some(edited));
+        assert_eq!(again.lock().my_crates.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Hot cues or a grid that couldn't be written (the disk full, the file
+    /// held open by another program) are written the next time round, with
+    /// nothing else changed meanwhile.
+    #[test]
+    fn edits_that_failed_to_save_are_saved_next_time() {
+        let dir = std::env::temp_dir().join(format!("tandem-save-again-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || {
+            Arc::new(Mutex::new(Library::new(
+                dir.join("shared"),
+                dir.join("library-cache.json"),
+            )))
+        };
+        let lib = open();
+        let id = TrackId([5; 32]);
+        let mut cues = [None; HOT_CUES];
+        cues[3] = Some(64.0);
+        save_hot_cues(&lib, id, cues);
+        let edited = BeatGrid::new(0.2, 124.0).unwrap().set_marker(30.0).unwrap();
+        set_user_grid(&lib, id, None, Some(edited));
+        // Neither can be written: a folder is where each temporary file goes.
+        for f in ["hotcues.tmp", "beatgrids.tmp"] {
+            std::fs::create_dir_all(dir.join(f).join("x")).unwrap();
+        }
+        lib.lock().save_cache();
+        assert_eq!(saved_hot_cues(&open(), id), None);
+        assert_eq!(user_grid(&open(), id), None);
+        for f in ["hotcues.tmp", "beatgrids.tmp"] {
+            std::fs::remove_dir_all(dir.join(f)).unwrap();
+        }
+        lib.lock().save_cache();
+        assert_eq!(saved_hot_cues(&open(), id), Some(cues));
+        assert_eq!(user_grid(&open(), id), Some(edited));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A file whose tags were rewritten (by Serato, say, when it analyses
+    /// a track or saves its cues) has new content, so a new content hash:
+    /// the hot cues and edited grid saved for it before follow it. A
+    /// different song saved under the same name gets none of them.
+    #[test]
+    fn a_retagged_file_keeps_its_hot_cues_and_grid() {
+        use lofty::config::WriteOptions;
+        use lofty::prelude::*;
+        use lofty::tag::{Tag, TagType};
+        let dir = std::env::temp_dir().join(format!("tandem-retag-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("Artist - Song.wav");
+        let signal = crate::audio::test_signal(44_100, 2.0, 330.0);
+        crate::audio::write_wav(&wav, 44_100, &signal).unwrap();
+        let retag = |title: &str| {
+            let mut tag = Tag::new(TagType::RiffInfo);
+            tag.set_title(title.to_string());
+            tag.save_to_path(&wav, WriteOptions::default()).unwrap();
+        };
+        let open = || {
+            Arc::new(Mutex::new(Library::new(
+                dir.join("shared"),
+                dir.join("library-cache.json"),
+            )))
+        };
+        let lib = open();
+        let first = hash_path(&lib, &wav).unwrap();
+        let mut cues = [None; HOT_CUES];
+        cues[1] = Some(1.5);
+        save_hot_cues(&lib, first, cues);
+        let edited = BeatGrid::new(0.2, 124.0).unwrap().set_marker(1.0).unwrap();
+        set_user_grid(&lib, first, None, Some(edited));
+
+        // Retagged, then loaded.
+        retag("Song (edit)");
+        let second = hash_path(&lib, &wav).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(saved_hot_cues(&lib, second), Some(cues));
+        assert_eq!(user_grid(&lib, second), Some(edited));
+
+        // Retagged again, listed by a scan, then loaded.
+        retag("Song (another edit)");
+        lib.lock().folders.push(dir.clone());
+        scan(&lib, folder_key(&dir), SourceKind::Folder(dir.clone()));
+        assert_eq!(titles(&lib, &folder_key(&dir)), ["Song (another edit)"]);
+        let third = hash_path(&lib, &wav).unwrap();
+        assert_ne!(third, second);
+        lib.lock().save_cache();
+        let again = open();
+        assert_eq!(
+            saved_hot_cues(&again, third),
+            Some(cues),
+            "kept across restarts"
+        );
+        assert_eq!(user_grid(&again, third), Some(edited));
+        // The originals are kept too: another copy may still have them.
+        assert_eq!(saved_hot_cues(&again, first), Some(cues));
+
+        // Another song, of another length, in its place.
+        let other = crate::audio::test_signal(44_100, 3.0, 440.0);
+        crate::audio::write_wav(&wav, 44_100, &other).unwrap();
+        let fourth = hash_path(&again, &wav).unwrap();
+        assert_eq!(saved_hot_cues(&again, fourth), None);
+        assert_eq!(user_grid(&again, fourth), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 
