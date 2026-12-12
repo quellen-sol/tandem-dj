@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tandem_core::config::{tempo_range_label, FrameRate, LibrarySort, Paths, Settings};
+use tandem_core::filter::{self, FilterCounts, TrackFilter};
 use tandem_core::library::{self, LibTrack, Library, SortRow, SourceKind};
 use tandem_core::mapping::{ControllerCard, MidiOut};
 use tandem_core::meter::LevelMeters;
@@ -226,9 +227,10 @@ pub enum OverList {
 }
 
 /// Why a crate's tracks can't be reordered by hand as they're shown, if
-/// they can't: sorted by a column, or searched, the rows aren't in the
-/// crate's own order, so a move between two of them means nothing there.
-pub fn reorder_off(sort: Option<LibrarySort>, search: &str) -> Option<String> {
+/// they can't: sorted by a column, searched or filtered, the rows aren't
+/// the crate's own order (or not all of it), so a move between two of them
+/// means nothing there.
+pub fn reorder_off(sort: Option<LibrarySort>, search: &str, filtered: bool) -> Option<String> {
     let heading = sort.map(|s| match s.column {
         tandem_core::config::SortColumn::Title => "TITLE",
         tandem_core::config::SortColumn::Artist => "ARTIST",
@@ -236,16 +238,33 @@ pub fn reorder_off(sort: Option<LibrarySort>, search: &str) -> Option<String> {
         tandem_core::config::SortColumn::Key => "KEY",
         tandem_core::config::SortColumn::Time => "TIME",
     });
-    match (heading, search.trim().is_empty()) {
-        (None, true) => None,
-        (Some(h), true) => Some(format!(
-            "Can't reorder while sorted by {h} (click {h} until its arrow goes)"
-        )),
-        (None, false) => Some("Can't reorder while searching (clear the search)".into()),
-        (Some(h), false) => Some(format!(
-            "Can't reorder while sorted and searching (click {h} until its arrow goes, and clear the search)"
-        )),
+    let mut why = Vec::new();
+    let mut fix = Vec::new();
+    if let Some(h) = heading {
+        why.push(format!("sorted by {h}"));
+        fix.push(format!("click {h} until its arrow goes"));
     }
+    if !search.trim().is_empty() {
+        why.push("searching".to_string());
+        fix.push("clear the search".to_string());
+    }
+    if filtered {
+        why.push("filtered".to_string());
+        fix.push("clear the filter".to_string());
+    }
+    // "a", "a and b", "a, b and c".
+    let list = |items: &[String], and: &str| match items {
+        [] => String::new(),
+        [a] => a.clone(),
+        [rest @ .., last] => format!("{}{and}{last}", rest.join(", ")),
+    };
+    (!why.is_empty()).then(|| {
+        format!(
+            "Can't reorder while {} ({})",
+            list(&why, " and "),
+            list(&fix, ", and ")
+        )
+    })
 }
 
 /// The row a track moved from row `from` to gap `gap` (0 is above the
@@ -296,6 +315,7 @@ pub struct FilterKey {
     /// Changes when tracks' details (BPM, key, names) change.
     rev: u64,
     sort: Option<LibrarySort>,
+    filter: TrackFilter,
 }
 
 /// The row to select after the list was refiltered or resorted, and whether
@@ -318,6 +338,9 @@ fn reselect(
         Some(p) if p.query != key.query && key.query.is_empty() => (found.unwrap_or(0), true),
         // A new search: its first match, at the top.
         Some(p) if p.query != key.query => (0, true),
+        // The filter changed: the track that was selected if it's still
+        // shown, else the first one, in view.
+        Some(p) if p.filter != key.filter => (found.unwrap_or(0), true),
         // Same rows, re-sorted or with new details: follow the track. Re-sorted
         // by hand: bring it into view.
         Some(p) => match found {
@@ -357,6 +380,42 @@ fn room_row(t: &TrackInfo) -> SortRow<'_> {
         key: t.key,
         duration: t.duration,
     }
+}
+
+/// The rows of a list on show, as indices into it: the tracks that match the
+/// search and get through the filter, in the sort's order (the list's own
+/// order without one), and what the filter hid. `row` gives a track's cells.
+///
+/// The search matches title and artist: every word must be in one of them,
+/// and "|" separates alternatives ("house | garage"). The filter never
+/// changes the list, only which of its rows show.
+fn list_rows<'a>(
+    len: usize,
+    query: &str,
+    filter: &TrackFilter,
+    sort: Option<LibrarySort>,
+    row: impl Fn(usize) -> SortRow<'a>,
+) -> (Vec<usize>, FilterCounts) {
+    let q = query.trim().to_lowercase();
+    let matches = |r: SortRow| {
+        let (t, a) = (r.title.to_lowercase(), r.artist.to_lowercase());
+        q.split('|').any(|alt| {
+            alt.split_whitespace()
+                .all(|w| t.contains(w) || a.contains(w))
+        })
+    };
+    let mut rows: Vec<usize> = (0..len).filter(|&i| matches(row(i))).collect();
+    let counts = filter::filter_rows(&mut rows, filter, &row);
+    if let Some(sort) = sort {
+        library::sort_rows(&mut rows, sort, &row);
+    }
+    (rows, counts)
+}
+
+/// The row the browse knob moves to from `sel`, `delta` clicks on, in a list
+/// of `n` rows (the rows on show: searched, filtered and sorted).
+fn knob_row(sel: usize, delta: i32, n: usize) -> usize {
+    (sel as i64 + delta as i64).clamp(0, n.saturating_sub(1) as i64) as usize
 }
 
 /// Changes when any room track's BPM or key does, or the tracks change
@@ -416,6 +475,8 @@ pub struct UiState {
     pub scroll_to_sel: bool,
     pub filtered: Vec<usize>,
     pub filter_key: Option<FilterKey>,
+    /// The BPM and key filter, on every list until it's cleared.
+    pub filter: crate::ui_filter::FilterUi,
     /// What the browse knob moves through.
     pub browse_focus: BrowseFocus,
     /// Bring the list on show into view on the left (the knob moved).
@@ -662,6 +723,7 @@ impl TandemApp {
             scroll_to_sel: false,
             filtered: Vec::new(),
             filter_key: None,
+            filter: Default::default(),
             browse_focus: BrowseFocus::Tracks,
             scroll_to_source: false,
             source_browsed: false,
@@ -968,8 +1030,7 @@ impl TandemApp {
             BrowseFocus::Tracks => {
                 let n = self.ui.filtered.len();
                 if n > 0 {
-                    self.ui.sel_index =
-                        (self.ui.sel_index as i64 + delta as i64).clamp(0, n as i64 - 1) as usize;
+                    self.ui.sel_index = knob_row(self.ui.sel_index, delta, n);
                     self.ui.scroll_to_sel = true;
                 }
             }
@@ -1289,12 +1350,14 @@ impl TandemApp {
         self.mark_dirty();
     }
 
-    /// Recompute which rows match the search, in sorted order, when the
-    /// list, the query, the sort or the tracks' details change.
+    /// Recompute which rows match the search and the filter, in sorted
+    /// order, when the list, the query, the filter, the sort or the tracks'
+    /// details change.
     fn refresh_filter(&mut self, view: &SessionView) {
         let q = self.ui.search.trim().to_lowercase();
         let src = self.ui.source.key();
         let sort = self.settings.library_sort;
+        let filter = self.ui.filter.on;
         let lib = self.library.clone();
         let lib = lib.lock();
         let room = self.ui.source.room_tracks(view);
@@ -1312,52 +1375,20 @@ impl TandemApp {
             len,
             rev,
             sort,
+            filter,
         };
         if self.ui.filter_key.as_ref() == Some(&key) {
             return;
         }
         // The track under the selection, to keep it selected.
         let selected = self.ui.filtered.get(self.ui.sel_index).copied();
-        let matches = |t: &str, a: &str| {
-            let (t, a) = (t.to_lowercase(), a.to_lowercase());
-            // Words must all match; "|" separates alternatives ("house | garage").
-            q.split('|').any(|alt| {
-                alt.split_whitespace()
-                    .all(|w| t.contains(w) || a.contains(w))
-            })
+        let (rows, counts) = match (room, lib.lists.get(&src)) {
+            (Some(tracks), _) => list_rows(len, &q, &filter, sort, |i| room_row(&tracks[i])),
+            (None, Some(l)) => list_rows(len, &q, &filter, sort, |i| lib_row(&l.tracks[i])),
+            (None, None) => Default::default(),
         };
-        self.ui.filtered = match room {
-            Some(tracks) => tracks
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| matches(&t.title, &t.artist))
-                .map(|(i, _)| i)
-                .collect(),
-            None => lib
-                .lists
-                .get(&src)
-                .map(|l| {
-                    l.tracks
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, t)| matches(&t.title, &t.artist))
-                        .map(|(i, _)| i)
-                        .collect()
-                })
-                .unwrap_or_default(),
-        };
-        if let Some(sort) = sort {
-            match room {
-                Some(tracks) => {
-                    library::sort_rows(&mut self.ui.filtered, sort, |i| room_row(&tracks[i]))
-                }
-                None => {
-                    if let Some(l) = lib.lists.get(&src) {
-                        library::sort_rows(&mut self.ui.filtered, sort, |i| lib_row(&l.tracks[i]));
-                    }
-                }
-            }
-        }
+        self.ui.filtered = rows;
+        self.ui.filter.counts = counts;
         let prev = self.ui.filter_key.replace(key.clone());
         let (row, scroll) = reselect(
             prev.as_ref(),
@@ -2012,6 +2043,7 @@ mod tests {
             len: 10,
             rev: 0,
             sort,
+            filter: TrackFilter::default(),
         }
     }
 
@@ -2206,5 +2238,140 @@ mod tests {
             window(-2400.0, 300.0, 1456.0, 1400.0),
             screen
         ));
+    }
+
+    /// A list of tracks with a title, an artist, a BPM and a key, as the
+    /// library has them (BPM and key once analysed).
+    fn tracks() -> Vec<LibTrack> {
+        let t = |title: &str, artist: &str, bpm: Option<f64>, key: Option<&str>| LibTrack {
+            path: PathBuf::from(format!("{title}.mp3")),
+            size: 1,
+            title: title.into(),
+            artist: artist.into(),
+            bpm: None,
+            duration: 200.0,
+            grid_bpm: bpm,
+            key: key.and_then(tandem_core::keys::parse),
+        };
+        vec![
+            t("Around", "Daft Punk", Some(121.0), Some("8A")), // 0
+            t("Bassline", "Kerri", Some(126.0), Some("9A")),   // 1
+            t("Cola", "CamelPhat", Some(124.0), Some("1A")),   // 2
+            t("Daft Edit", "Someone", None, Some("8A")),       // 3: no BPM
+            t("Echoes", "Daft Punk", Some(87.0), Some("8B")),  // 4: half of 174
+            t("Fresh", "Daft Punk", Some(128.0), None),        // 5: no key
+            t("Gold", "Ama", Some(174.0), Some("8A")),         // 6
+        ]
+    }
+
+    fn rows(
+        tracks: &[LibTrack],
+        query: &str,
+        f: &TrackFilter,
+        sort: Option<LibrarySort>,
+    ) -> (Vec<usize>, FilterCounts) {
+        list_rows(tracks.len(), query, f, sort, |i| lib_row(&tracks[i]))
+    }
+
+    fn filter(lo: Option<f64>, hi: Option<f64>, keys: &str) -> TrackFilter {
+        TrackFilter {
+            bpm_min: lo,
+            bpm_max: hi,
+            half_double: false,
+            keys: keys.parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn the_filter_works_with_the_search_and_the_sort() {
+        let t = tracks();
+        let off = TrackFilter::default();
+        // Off: the search alone, in the list's own order.
+        assert_eq!(
+            rows(&t, "", &off, None),
+            ((0..7).collect(), FilterCounts::default())
+        );
+        assert_eq!(rows(&t, "daft", &off, None).0, [0, 3, 4, 5]);
+        // A BPM range: tracks with no BPM are hidden and counted.
+        let house = filter(Some(120.0), Some(128.0), "");
+        let (r, c) = rows(&t, "", &house, None);
+        assert_eq!(r, [0, 1, 2, 5]);
+        assert_eq!((c.hidden, c.no_bpm, c.no_key), (3, 1, 0));
+        // With the search: only what the search shows is counted.
+        let (r, c) = rows(&t, "daft", &house, None);
+        assert_eq!(r, [0, 5]);
+        assert_eq!((c.hidden, c.no_bpm, c.no_key), (2, 1, 0));
+        // Keys, sorted by BPM high to low.
+        let by_bpm_down = Some(LibrarySort {
+            column: SortColumn::Bpm,
+            descending: true,
+        });
+        let (r, c) = rows(&t, "", &filter(None, None, "8A 9A"), by_bpm_down);
+        assert_eq!(r, [6, 1, 0, 3], "the one with no BPM sorts last");
+        assert_eq!((c.hidden, c.no_bpm, c.no_key), (3, 0, 1));
+        // Both, sorted by title: what's in both.
+        let by_title = Some(LibrarySort {
+            column: SortColumn::Title,
+            descending: false,
+        });
+        let (r, _) = rows(&t, "", &filter(Some(120.0), Some(128.0), "8A"), by_title);
+        assert_eq!(r, [0]);
+        // Half or double time.
+        let mut dnb = filter(Some(170.0), Some(176.0), "");
+        assert_eq!(rows(&t, "", &dnb, None).0, [6]);
+        dnb.half_double = true;
+        assert_eq!(rows(&t, "", &dnb, None).0, [4, 6]);
+        // The room's list (the tracks loaded in the room) filters the same way.
+        let room: Vec<TrackInfo> = Vec::new();
+        assert_eq!(
+            list_rows(0, "", &house, None, |i| room_row(&room[i])),
+            (vec![], FilterCounts::default())
+        );
+    }
+
+    #[test]
+    fn the_browse_knob_walks_the_filtered_rows_only() {
+        let t = tracks();
+        let (r, _) = rows(&t, "", &filter(None, None, "8A"), None);
+        assert_eq!(r, [0, 3, 6]);
+        // Three clicks on from the top lands on the last row shown, track 6,
+        // and further goes nowhere: the hidden tracks are never stepped on.
+        let mut sel = 0;
+        let mut seen = vec![r[sel]];
+        for _ in 0..4 {
+            sel = knob_row(sel, 1, r.len());
+            seen.push(r[sel]);
+        }
+        assert_eq!(seen, [0, 3, 6, 6, 6]);
+        assert_eq!(knob_row(sel, -5, r.len()), 0);
+        assert_eq!(knob_row(0, 1, 0), 0, "an empty list");
+    }
+
+    #[test]
+    fn a_new_filter_keeps_the_track_if_it_still_shows() {
+        let before = key("all", "", None);
+        let mut filtered = key("all", "", None);
+        filtered.filter = filter(Some(120.0), Some(128.0), "");
+        // Track 5 was selected (row 5); it's still shown, at row 3.
+        assert_eq!(
+            reselect(Some(&before), &filtered, Some(5), &[0, 1, 2, 5], 5),
+            (3, true)
+        );
+        // Track 3 was selected and is hidden now: the first row.
+        assert_eq!(
+            reselect(Some(&before), &filtered, Some(3), &[0, 1, 2, 5], 3),
+            (0, true)
+        );
+        // Cleared again: back to it.
+        assert_eq!(
+            reselect(
+                Some(&filtered),
+                &before,
+                Some(5),
+                &(0..7).collect::<Vec<_>>(),
+                3
+            ),
+            (5, true)
+        );
     }
 }

@@ -914,6 +914,31 @@ Asked for by the owner ([#11](https://github.com/quellen-sol/tandem-dj/issues/11
 7. In a room, share the crate live and reorder it: does the other DJ see the new order within a second or two? With their view of it sorted by a column, does it stay sorted correctly?
 8. In a Serato crate, a folder and a list another DJ shares live, drag a track up or down: nothing moves.
 
+### v0.18.2: filtering the library by BPM and key
+
+Asked for by the owner ([#15](https://github.com/quellen-sol/tandem-dj/issues/15)): "a comprehensive filtering system to the library browser, where people can filter by ranges of bpm and keys".
+
+- **Filter**, beside the search box, opens a panel: **BPM** from and to (either may be empty), **Half or double time too**, the 24 Camelot keys to click (shift-click for every key from the last one clicked), a box to type keys in (`8A`, `4-7B`, `10-12` for both letters, `11-2A` round past 12, `Am`), and **Mixes with deck A–D**, which sets the deck's BPM ±5% and the keys next to its key on the wheel (the same, one either way, its relative major or minor), once, when clicked.
+- **Every list:** All Music, folders, your crates, Serato crates, Shared with me, the room's tracks and lists shared live. It works with the search and the sort, and stays on from list to list until cleared; Tandem starts without one.
+- **Plainly on:** the button is lit amber and a **FILTER ON** line under the list's name says what the filter is and how many tracks it hides, with how many of those have no BPM or no key yet (a BPM range hides tracks with no BPM, keys hide tracks with no key). **✖ Clear filter** on that line clears it in one click.
+- A BPM counts as the list shows it, to 0.1 (a track reading 128.0 is in "up to 128"); a range typed the wrong way round is the same range.
+- The browse knob moves through the tracks shown. Changing the filter keeps the selected track if it still shows. Filtering never changes a crate's order, and a crate can't be reordered by hand while it's on: the label says "Can't reorder while filtered (clear the filter)".
+- The filter's logic is `tandem_core::filter`. Nothing changes in the room protocol (21, as v0.17.2 to v0.18.1), the library cache or `crates.json`.
+
+**Not tried on a PC.** Checked by the unit tests in tandem-core (typing keys and ranges and writing them back, the short way round for a shift-click, the Camelot neighbours, BPM ranges open at one end or typed backwards, half and double time, what's hidden and counted, the order kept) and by the UI tests (clicking keys and shift-click ranges, typing keys and BPMs, a bad key said and ignored, Mixes with deck, the Filter button opening its panel above it and lit while on, the FILTER ON line's text and ✖ Clear filter, the filter with the search and each sort, the knob stepping only through the tracks shown, the selected track kept, no reordering while filtered). These ran on Linux; the Windows build and its self-test pass in CI. Nobody has opened the panel on a real screen, seen whether it fits above the library on a small window, filtered a real library, used Mixes with deck on a playing deck, or turned a controller's browse knob through a filtered list.
+
+#### Test plan for the library filter
+
+1. Open **All Music** and click **Filter**. Does the panel open above the button, inside the window, with the BPM boxes, the 24 keys and Mixes with deck? Type 120 and 128: is the list only 120–128 BPM tracks, the button amber, and a **FILTER ON** line saying "120–128 BPM" and how many it hides?
+2. Clear the "to" box: "120 BPM and up"? Type 128 in "from" and 120 in "to": the same as 120–128?
+3. Click 8A, then 9A, then 8A again: is the list in 9A only? Click 4B, shift-click 7B: are 4B to 7B lit? Type `11-2A, Em` in the key box: 11A, 12A, 1A, 2A and 9A? Type `13Z`: does it say that's not a key, and keep the keys you had?
+4. In a list with tracks that haven't been analysed, filter by BPM: does the line say how many have no BPM yet? Click **Analyze BPM**: do they come in as they're analysed?
+5. Load a track on deck A and play it. **Mixes with deck A**: is the range its BPM ±5% and the keys its key, one either side and the relative key? Move the tempo fader: the filter stays as it was?
+6. With a filter on, type a search and sort by BPM: only tracks that match both, in BPM order? Go to another list: still filtered?
+7. Turn the browse knob through a filtered list: does it skip the hidden tracks and stop at the last one shown? Load one with the knob: is it the one selected?
+8. In one of your crates, with the filter on, drag a track within the crate: no line, and "Can't reorder while filtered"? **✖ Clear filter**: is the crate in the order it was, and can you reorder it again?
+9. Try **Half or double time too** with 170 to 176: does an 87 BPM track show?
+
 ### v0.18.3: hot cues and grid edits always saved
 
 Asked for by the owner: hot cues and beatgrid edits must save permanently. Since v0.17.2 they were saved, but some never were or didn't last:

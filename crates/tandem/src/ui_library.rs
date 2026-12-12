@@ -5,6 +5,7 @@ use crate::app::{
     OverList, Source, TandemApp,
 };
 use crate::ui_decks::{fmt_time, DeckLayout, FxStrip, DECK_COLORS};
+use crate::ui_filter::{filter_button, filter_line, DeckNow};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, RichText, Sense};
 use std::path::PathBuf;
 use tandem_core::config::SortColumn;
@@ -765,9 +766,22 @@ impl TandemApp {
         let live = view.live.iter().find(|l| l.key == key).cloned();
         let room_crate = src.room_crate(view).cloned();
 
+        let decks: Vec<DeckNow> = (0..shown)
+            .map(|d| {
+                let st = &view.room.decks[d];
+                let loaded = st.track.is_some();
+                DeckNow {
+                    letter: deck_letter(d),
+                    color: DECK_COLORS[d],
+                    bpm: st.effective_bpm_at(view.now).filter(|_| loaded),
+                    key: st.tempo_key().filter(|_| loaded),
+                }
+            })
+            .collect();
         ui.horizontal(|ui| {
             ui.label(RichText::new(self.list_label(&src, view)).strong());
             self.search_box(ui);
+            filter_button(ui, &mut self.ui.filter, &decks);
             ui.label("Load to");
             let spacing = ui.spacing().item_spacing.x;
             ui.spacing_mut().item_spacing.x = 3.0;
@@ -883,6 +897,9 @@ impl TandemApp {
         if let Some(e) = error {
             ui.label(RichText::new(e).color(Color32::from_rgb(240, 90, 90)));
         }
+        if self.ui.filter.on.is_on() && filter_line(ui, &self.ui.filter.on, self.ui.filter.counts) {
+            self.ui.filter.clear();
+        }
 
         let row_h = 22.0;
         let width = ui.available_width();
@@ -965,6 +982,9 @@ impl TandemApp {
         if n == 0 {
             ui.add_space(12.0);
             let hint = match src {
+                _ if self.ui.filter.counts.hidden > 0 => {
+                    "Nothing here gets through the filter. ✖ Clear filter shows every track."
+                }
                 Source::Room => "Tracks you or the other DJs load will appear here.",
                 Source::Shared => "Nothing shared with you yet.",
                 Source::Live { .. } if room_crate.is_none() => "No longer shared.",
@@ -998,7 +1018,7 @@ impl TandemApp {
         // it: only in the crate's own order (not sorted or searched).
         let carried =
             egui::DragAndDrop::payload::<DragTracks>(ui.ctx()).filter(|d| moves_within(&src, d));
-        let off = reorder_off(sort, &self.ui.search);
+        let off = reorder_off(sort, &self.ui.search, self.ui.filter.on.is_on());
         let mut over_list = None;
         let mut reorder: Option<(PathBuf, Option<PathBuf>, usize)> = None;
         let lib = self.library.clone();
@@ -1847,12 +1867,16 @@ mod tests {
     }
 
     #[test]
-    fn a_crate_sorted_or_searched_cant_be_reordered_and_says_why() {
+    fn a_crate_sorted_searched_or_filtered_cant_be_reordered_and_says_why() {
         let sorted = Some(LibrarySort {
             column: SortColumn::Bpm,
             descending: false,
         });
-        for off in [reorder_off(sorted, ""), reorder_off(None, "daft")] {
+        for off in [
+            reorder_off(sorted, "", false),
+            reorder_off(None, "daft", false),
+            reorder_off(None, "", true),
+        ] {
             let why = off.clone().unwrap();
             let mut l = CrateList::new(4, off);
             l.drag(
@@ -1921,24 +1945,33 @@ mod tests {
     }
 
     #[test]
-    fn the_reason_names_the_sort_and_the_search() {
+    fn the_reason_names_the_sort_the_search_and_the_filter() {
         let by = |column| {
             Some(LibrarySort {
                 column,
                 descending: true,
             })
         };
-        assert_eq!(reorder_off(None, ""), None);
-        assert_eq!(reorder_off(None, "  "), None);
-        let sorted = reorder_off(by(SortColumn::Key), "").unwrap();
+        assert_eq!(reorder_off(None, "", false), None);
+        assert_eq!(reorder_off(None, "  ", false), None);
+        let sorted = reorder_off(by(SortColumn::Key), "", false).unwrap();
         assert!(
             sorted.contains("sorted by KEY") && sorted.contains("click KEY"),
             "{sorted}"
         );
-        let searched = reorder_off(None, "daft").unwrap();
+        let searched = reorder_off(None, "daft", false).unwrap();
         assert!(searched.contains("searching"), "{searched}");
-        let both = reorder_off(by(SortColumn::Title), "daft").unwrap();
+        let both = reorder_off(by(SortColumn::Title), "daft", false).unwrap();
         assert!(both.contains("TITLE") && both.contains("search"), "{both}");
+        // The library's filter on: the list may be missing tracks.
+        assert_eq!(
+            reorder_off(None, "", true).unwrap(),
+            "Can't reorder while filtered (clear the filter)"
+        );
+        assert_eq!(
+            reorder_off(by(SortColumn::Bpm), "daft", true).unwrap(),
+            "Can't reorder while sorted by BPM, searching and filtered (click BPM until its arrow goes, clear the search, and clear the filter)"
+        );
     }
 
     #[test]
@@ -1982,7 +2015,7 @@ mod tests {
     #[test]
     fn the_label_by_the_pointer_says_it_moves_or_why_not() {
         let d = DragTracks::row(PathBuf::from("a.mp3"), "Track A".into(), "mine:1".into());
-        let why = reorder_off(None, "daft").unwrap();
+        let why = reorder_off(None, "daft", false).unwrap();
         let ctx = egui::Context::default();
         let label = |over: Option<OverList>| {
             let out = ctx.run(egui::RawInput::default(), |ctx| {
