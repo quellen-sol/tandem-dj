@@ -249,7 +249,8 @@ pub struct TrackList {
     rescan: bool,
     pub error: Option<String>,
     /// Bumped whenever a track's details change (BPM, key, names), so a
-    /// sorted view knows to re-sort.
+    /// sorted view knows to re-sort, and when a crate is reordered by hand,
+    /// so the rows on show and a live share follow.
     pub rev: u64,
 }
 
@@ -818,6 +819,81 @@ pub fn remove_from_crate(lib: &Arc<Mutex<Library>>, id: u64, paths: &[PathBuf]) 
     }
     scan(lib, my_crate_key(id), SourceKind::Mine(id));
     refresh_all(lib);
+}
+
+/// Move a track within a crate by hand: `path` goes just before `before`,
+/// or to the end with `None`. Files are matched as lists match them, so a
+/// path in other case or slashes on Windows is the same track. The new order
+/// is saved at once, and the crate's list follows without a rescan, with a
+/// new `rev` (so a crate shared live sends it to the room). Returns whether
+/// the order changed: not for a track the crate hasn't got, a `before` it
+/// hasn't got, or a move to where the track already is.
+pub fn move_in_crate(
+    lib: &Arc<Mutex<Library>>,
+    id: u64,
+    path: &Path,
+    before: Option<&Path>,
+) -> bool {
+    let rescan = {
+        let mut l = lib.lock();
+        let Some(c) = l.my_crates.iter_mut().find(|c| c.id == id) else {
+            return false;
+        };
+        if !move_before(&mut c.tracks, path, before, |p| p.as_path()) {
+            return false;
+        }
+        l.save_crates();
+        // Its list follows. One that's scanning read the crate before the
+        // move, so it goes round again, as does one that didn't have both
+        // tracks (a file gone since it was scanned).
+        match l.lists.get_mut(&my_crate_key(id)) {
+            None => false,
+            Some(list) => {
+                let followed = !list.scanning
+                    && move_before(&mut list.tracks, path, before, |t| t.path.as_path());
+                if followed {
+                    list.rev += 1;
+                }
+                !followed
+            }
+        }
+    };
+    if rescan {
+        scan(lib, my_crate_key(id), SourceKind::Mine(id));
+    }
+    true
+}
+
+/// Move the item that is `path` to just before the one that is `before`
+/// (the end for `None`). Whether the order changed.
+fn move_before<T>(
+    items: &mut Vec<T>,
+    path: &Path,
+    before: Option<&Path>,
+    path_of: impl Fn(&T) -> &Path,
+) -> bool {
+    let find = |p: &Path| {
+        let want = same_file(p);
+        items.iter().position(|t| same_file(path_of(t)) == want)
+    };
+    let Some(from) = find(path) else {
+        return false;
+    };
+    let to = match before {
+        Some(b) => match find(b) {
+            Some(to) => to,
+            None => return false,
+        },
+        None => items.len(),
+    };
+    // Where it goes, counted once it's out.
+    let to = if to > from { to - 1 } else { to };
+    if to == from {
+        return false;
+    }
+    let item = items.remove(from);
+    items.insert(to, item);
+    true
 }
 
 /// What the room is told about a library track (shared live in a crate):
@@ -1732,6 +1808,76 @@ mod tests {
         delete_crate(&lib, id);
         assert!(open().lock().my_crates.is_empty());
         assert!(!lib.lock().lists.contains_key(&key));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_crate_reordered_by_hand_keeps_its_order() {
+        let dir = std::env::temp_dir().join(format!("tandem-reorder-test-{}", fastrand::u64(..)));
+        let signal = crate::audio::test_signal(44_100, 0.2, 330.0);
+        let file = |f: &str| {
+            let p = dir.join("music").join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            crate::audio::write_wav(&p, 44_100, &signal).unwrap();
+            p
+        };
+        let (a, b, c, d) = (
+            file("A - One.wav"),
+            file("B - Two.wav"),
+            file("C - Three.wav"),
+            file("D - Four.wav"),
+        );
+        let open = || {
+            Arc::new(Mutex::new(Library::new(
+                dir.join("shared"),
+                dir.join("cache.json"),
+            )))
+        };
+        let lib = open();
+        let id = new_crate(&lib, "Gig");
+        add_to_crate(&lib, id, &[a.clone(), b.clone(), c.clone(), d.clone()]);
+        let key = my_crate_key(id);
+        assert_eq!(titles(&lib, &key), ["One", "Two", "Three", "Four"]);
+        let rev = || lib.lock().lists[&key].rev;
+        let saved = || open().lock().my_crate(id).unwrap().tracks.clone();
+
+        // Up to the top: the list on show follows at once, with a new rev
+        // (no rescan), and the new order is saved.
+        let before = rev();
+        assert!(move_in_crate(&lib, id, &d, Some(&a)));
+        assert!(!lib.lock().lists[&key].scanning);
+        assert_eq!(titles(&lib, &key), ["Four", "One", "Two", "Three"]);
+        assert!(rev() > before);
+        assert_eq!(saved(), [d.clone(), a.clone(), b.clone(), c.clone()]);
+        // Down to the end, and into the middle.
+        assert!(move_in_crate(&lib, id, &a, None));
+        assert_eq!(titles(&lib, &key), ["Four", "Two", "Three", "One"]);
+        assert!(move_in_crate(&lib, id, &a, Some(&b)));
+        assert_eq!(titles(&lib, &key), ["Four", "One", "Two", "Three"]);
+
+        // Dropped where it already is, or with a track the crate hasn't
+        // got: nothing changes, nothing is saved or sent.
+        let before = (rev(), saved());
+        assert!(!move_in_crate(&lib, id, &a, Some(&a)));
+        assert!(!move_in_crate(&lib, id, &a, Some(&b)));
+        assert!(!move_in_crate(&lib, id, &c, None));
+        assert!(!move_in_crate(&lib, id, &dir.join("music/E.wav"), None));
+        assert!(!move_in_crate(&lib, id, &a, Some(&dir.join("music/E.wav"))));
+        assert!(!move_in_crate(&lib, id.wrapping_add(1), &a, None));
+        assert_eq!((rev(), saved()), before);
+
+        // Kept across a restart: the list comes back in that order.
+        let lib = open();
+        scan(&lib, key.clone(), SourceKind::Mine(id));
+        assert_eq!(titles(&lib, &key), ["Four", "One", "Two", "Three"]);
+
+        // A missing file keeps its place among the others.
+        std::fs::remove_file(&b).unwrap();
+        scan(&lib, key.clone(), SourceKind::Mine(id));
+        assert_eq!(titles(&lib, &key), ["Four", "One", "Three"]);
+        assert!(move_in_crate(&lib, id, &c, Some(&d)));
+        assert_eq!(titles(&lib, &key), ["Three", "Four", "One"]);
+        assert_eq!(saved(), [c.clone(), d.clone(), a.clone(), b.clone()]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

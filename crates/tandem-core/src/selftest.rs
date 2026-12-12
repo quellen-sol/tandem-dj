@@ -633,6 +633,69 @@ fn run(root: &std::path::Path, say: &mut dyn FnMut(&str)) -> anyhow::Result<()> 
         took.as_secs_f64()
     ));
 
+    // Dave shares a crate of his live and reorders it by hand: the others
+    // get it in his new order.
+    crate::audio::write_wav(
+        &dave_dir.join("Dave - Live Two.wav"),
+        44_100,
+        &crate::audio::test_signal(44_100, 1.0, 550.0),
+    )?;
+    let one = dave_dir.join("Dave - Live One.wav");
+    let two = dave_dir.join("Dave - Live Two.wav");
+    let crate_id = crate::library::new_crate(&dave_lib, "Dave's warm-up");
+    crate::library::add_to_crate(&dave_lib, crate_id, &[one.clone(), two.clone()]);
+    let crate_key = crate::library::my_crate_key(crate_id);
+    let crate_listed = |n: usize| {
+        let l = dave_lib.lock();
+        l.lists
+            .get(&crate_key)
+            .is_some_and(|l| !l.scanning && l.tracks.len() == n)
+    };
+    wait_for("Dave's crate to be listed", Duration::from_secs(10), || {
+        crate_listed(2)
+    })?;
+    let listed = dave_lib.lock().lists[&crate_key].tracks.clone();
+    dave.lock()
+        .share_live(crate_key.clone(), "Dave's warm-up".into(), listed);
+    let crate_order = |h: &SessionHandle| -> Vec<String> {
+        let v = h.lock().view();
+        v.room_crates
+            .iter()
+            .find(|c| c.name == "Dave's warm-up")
+            .map(|c| c.tracks.iter().map(|t| t.title.clone()).collect())
+            .unwrap_or_default()
+    };
+    let everyone_sees = |order: &[&str]| {
+        [&alice, &bob, &erin]
+            .iter()
+            .all(|h| crate_order(h) == order)
+    };
+    wait_for(
+        "Dave's crate to reach the other DJs",
+        Duration::from_secs(10),
+        || everyone_sees(&["Live One", "Live Two"]),
+    )?;
+    ensure!(
+        crate::library::move_in_crate(&dave_lib, crate_id, &two, Some(&one)),
+        "moving a track in a crate changed nothing"
+    );
+    // As the app does when a list shared live changes.
+    let listed = dave_lib.lock().lists[&crate_key].tracks.clone();
+    dave.lock()
+        .update_live(&crate_key, "Dave's warm-up".into(), listed);
+    wait_for(
+        "Dave's new order to reach the other DJs",
+        Duration::from_secs(10),
+        || everyone_sees(&["Live Two", "Live One"]),
+    )?;
+    dave.lock().unshare_live(&crate_key);
+    wait_for("Dave's crate to go", Duration::from_secs(5), || {
+        [&alice, &bob, &erin]
+            .iter()
+            .all(|h| h.lock().view().room_crates.is_empty())
+    })?;
+    say("a crate shared live and reordered by hand reaches the other DJs in its new order");
+
     // A dropped link: Bob gets back in by himself, and the room has both
     // DJs' moves from while he was out.
     bob.lock().cut_link();

@@ -164,15 +164,19 @@ pub struct DragTracks {
     pub files: Arc<OnceLock<Vec<PathBuf>>>,
     /// Whose track it is, if it turns out not to be the DJ's own.
     pub owner: Option<String>,
+    /// The key of the list a row was dragged out of (`None` off a deck), so
+    /// a crate's own rows can move within it.
+    pub from: Option<String>,
 }
 
 impl DragTracks {
-    /// A library row's.
-    pub fn row(path: PathBuf, title: String) -> Self {
+    /// A library row's, out of the list with key `from`.
+    pub fn row(path: PathBuf, title: String, from: String) -> Self {
         Self {
             title,
             files: Arc::new(vec![path].into()),
             owner: None,
+            from: Some(from),
         }
     }
 
@@ -209,6 +213,48 @@ impl NotYours {
             "That's {}: ask them to send you a copy (Share…, then Send copies to keep).",
             self.whose()
         )
+    }
+}
+
+/// What letting go of a crate's own row over that crate's tracks would do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OverList {
+    /// Move it to the line between two rows.
+    Move,
+    /// Nothing: the list isn't in the crate's own order. Says why.
+    Cannot(String),
+}
+
+/// Why a crate's tracks can't be reordered by hand as they're shown, if
+/// they can't: sorted by a column, or searched, the rows aren't in the
+/// crate's own order, so a move between two of them means nothing there.
+pub fn reorder_off(sort: Option<LibrarySort>, search: &str) -> Option<String> {
+    let heading = sort.map(|s| match s.column {
+        tandem_core::config::SortColumn::Title => "TITLE",
+        tandem_core::config::SortColumn::Artist => "ARTIST",
+        tandem_core::config::SortColumn::Bpm => "BPM",
+        tandem_core::config::SortColumn::Key => "KEY",
+        tandem_core::config::SortColumn::Time => "TIME",
+    });
+    match (heading, search.trim().is_empty()) {
+        (None, true) => None,
+        (Some(h), true) => Some(format!(
+            "Can't reorder while sorted by {h} (click {h} until its arrow goes)"
+        )),
+        (None, false) => Some("Can't reorder while searching (clear the search)".into()),
+        (Some(h), false) => Some(format!(
+            "Can't reorder while sorted and searching (click {h} until its arrow goes, and clear the search)"
+        )),
+    }
+}
+
+/// The row a track moved from row `from` to gap `gap` (0 is above the
+/// first row) ends up on.
+pub fn moved_row(from: usize, gap: usize) -> usize {
+    if gap > from {
+        gap - 1
+    } else {
+        gap
     }
 }
 
@@ -313,12 +359,17 @@ fn room_row(t: &TrackInfo) -> SortRow<'_> {
     }
 }
 
-/// Changes when any room track's BPM or key does (the room list is short).
+/// Changes when any room track's BPM or key does, or the tracks change
+/// places (a list shared live, reordered by its DJ). The room's lists are
+/// short.
 fn room_rev(tracks: &[TrackInfo]) -> u64 {
     tracks.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, t| {
         let bpm = room_bpm(t).unwrap_or(-1.0).to_bits();
         let key = t.key.unwrap_or(-1) as u64;
-        (h ^ bpm ^ key.rotate_left(17)).wrapping_mul(0x0000_0100_0000_01b3)
+        let mut id = [0; 8];
+        id.copy_from_slice(&t.id.0[..8]);
+        let id = u64::from_le_bytes(id);
+        (h ^ bpm ^ key.rotate_left(17) ^ id.rotate_left(31)).wrapping_mul(0x0000_0100_0000_01b3)
     })
 }
 
@@ -377,6 +428,9 @@ pub struct UiState {
     pub mine_open: bool,
     /// It was closed, and is open while a track is being dragged.
     pub mine_sprung: bool,
+    /// A crate's own row is being dragged over its tracks, this frame: what
+    /// letting go would do, for the label by the pointer.
+    pub over_list: Option<OverList>,
     /// A deck's track dropped on a crate (or on ➕ New crate) before its
     /// file was found.
     pub dropped: Option<(Option<u64>, DragTracks)>,
@@ -614,6 +668,7 @@ impl TandemApp {
             crates_open: true,
             mine_open: true,
             mine_sprung: false,
+            over_list: None,
             dropped: None,
             crate_dialog: None,
             live_sent: HashMap::new(),
@@ -1958,6 +2013,46 @@ mod tests {
             rev: 0,
             sort,
         }
+    }
+
+    /// A crate reordered by hand reaches the room as a change: the sharing
+    /// booth tells the new order from the old (and sends it within a
+    /// second), and a booth showing it, sorted or not, works its rows out
+    /// again, even when the tracks that swapped have the same BPM and key.
+    #[test]
+    fn a_reordered_list_is_a_change_on_both_sides() {
+        let lib = |p: &str| LibTrack {
+            path: p.into(),
+            size: 1,
+            title: p.into(),
+            artist: String::new(),
+            bpm: None,
+            duration: 60.0,
+            grid_bpm: None,
+            key: None,
+        };
+        let (a, b) = (lib("a.mp3"), lib("b.mp3"));
+        assert_ne!(
+            files_of(&[a.clone(), b.clone()]),
+            files_of(&[b.clone(), a.clone()])
+        );
+        let room = |n: u8| TrackInfo {
+            id: TrackId([n; 32]),
+            title: format!("{n}"),
+            artist: String::new(),
+            bpm: None,
+            duration: 60.0,
+            size: 1,
+            file_name: format!("{n}.mp3"),
+            grid: None,
+            key: None,
+        };
+        let (one, two) = (room(1), room(2));
+        assert_ne!(
+            room_rev(&[one.clone(), two.clone()]),
+            room_rev(&[two.clone(), one.clone()])
+        );
+        assert_eq!(room_rev(&[one.clone(), two.clone()]), room_rev(&[one, two]));
     }
 
     #[test]

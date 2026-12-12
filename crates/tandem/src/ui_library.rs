@@ -1,7 +1,8 @@
 //! Library browser: sources on the left, tracks on the right.
 
 use crate::app::{
-    lib_bpm, room_bpm, BrowseFocus, CrateDialog, CrateMode, DragTracks, Source, TandemApp,
+    lib_bpm, moved_row, reorder_off, room_bpm, BrowseFocus, CrateDialog, CrateMode, DragTracks,
+    OverList, Source, TandemApp,
 };
 use crate::ui_decks::{fmt_time, DeckLayout, FxStrip, DECK_COLORS};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, RichText, Sense};
@@ -42,9 +43,14 @@ fn crate_drop(ui: &egui::Ui, r: &egui::Response) -> Option<DragTracks> {
 }
 
 /// The title that follows the pointer while a track is dragged, and why no
-/// crate takes it, if none does.
-fn drag_label(ctx: &egui::Context, d: &DragTracks, at: egui::Pos2) {
-    let no = d.file_for(&[]).and_then(|f| f.err());
+/// crate takes it, if none does. Over its own crate's tracks (`over`), it
+/// says it moves there, or why it can't.
+fn drag_label(ctx: &egui::Context, d: &DragTracks, at: egui::Pos2, over: Option<&OverList>) {
+    let no = match over {
+        Some(OverList::Cannot(why)) => Some(why.clone()),
+        Some(OverList::Move) => None,
+        None => d.file_for(&[]).and_then(|f| f.err()).map(|no| no.short()),
+    };
     let p = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
         egui::Id::new("dragged track"),
@@ -53,12 +59,15 @@ fn drag_label(ctx: &egui::Context, d: &DragTracks, at: egui::Pos2) {
         Some(no) => (
             Color32::from_rgb(58, 42, 40),
             REFUSED,
-            format!("✖ {}\n{}", d.title, no.short()),
+            format!("✖ {}\n{no}", d.title),
         ),
         None => (
             Color32::from_rgb(40, 60, 52),
             LIVE,
-            format!("📦 {}", d.title),
+            match over {
+                Some(OverList::Move) => format!("↕ {}", d.title),
+                _ => format!("📦 {}", d.title),
+            },
         ),
     };
     let galley = p.layout_no_wrap(text, FontId::proportional(13.0), Color32::from_gray(235));
@@ -81,10 +90,16 @@ fn drag_label(ctx: &egui::Context, d: &DragTracks, at: egui::Pos2) {
 /// With a track being dragged near the top or bottom of the source list
 /// (`ui`, all of it), scroll it that way, so there's no crate out of reach.
 fn drag_scroll(ui: &egui::Ui) {
+    edge_scroll(ui, ui.clip_rect(), ui.min_rect());
+}
+
+/// With a track being dragged near the top or bottom of `shown`, the part
+/// on screen of a scrolling list that's `all` in full, scroll it that way.
+/// Called from inside the list.
+fn edge_scroll(ui: &egui::Ui, shown: egui::Rect, all: egui::Rect) {
     const EDGE: f32 = 24.0;
     /// Points a second, at the very edge.
     const SPEED: f32 = 700.0;
-    let (shown, all) = (ui.clip_rect(), ui.min_rect());
     let Some(p) = (ui.ctx().pointer_latest_pos()).filter(|p| shown.contains(*p)) else {
         return;
     };
@@ -97,6 +112,68 @@ fn drag_scroll(ui: &egui::Ui) {
     if dy != 0.0 {
         ui.scroll_with_delta_animation(vec2(0.0, dy), egui::style::ScrollAnimation::none());
     }
+}
+
+/// The gap a track dragged to `y` would go into, in a list of `n` rows
+/// `pitch` apart (`row_h` tall), with `y` measured from the top of the
+/// first row: 0 is above the first row, `n` below the last. Over a row,
+/// its top half is the gap above it and its bottom half the gap below.
+fn insert_gap(y: f32, pitch: f32, row_h: f32, n: usize) -> usize {
+    let row = (y / pitch).floor();
+    let gap = if y - row * pitch < row_h / 2.0 {
+        row
+    } else {
+        row + 1.0
+    };
+    gap.clamp(0.0, n as f32) as usize
+}
+
+/// A crate's own row dragged over that crate's tracks, `n` rows of
+/// `row_h`: draws a line where it would go, and scrolls the list when it's
+/// held near the top or bottom. Returns what letting go there does, and the
+/// gap it goes into once it's let go. With `off` (why the rows can't be
+/// reordered as shown), no line: the pointer says no, and letting go does
+/// nothing. Call from inside the list's `show_rows`, after its rows, with
+/// the first row it drew (`first`). `None` while the pointer is elsewhere.
+fn reorder_over(
+    ui: &egui::Ui,
+    n: usize,
+    first: usize,
+    row_h: f32,
+    off: Option<&str>,
+) -> Option<(OverList, Option<usize>)> {
+    // The list on screen: as wide as its rows (a vertical list's clip is as
+    // wide as what holds it), as far as it's scrolled into view.
+    let clip = ui.clip_rect();
+    let shown =
+        egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), clip.y_range()).intersect(clip);
+    let p = ui.ctx().pointer_latest_pos()?;
+    if !shown.contains(p) || !ui.rect_contains_pointer(shown) {
+        return None;
+    }
+    if let Some(why) = off {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+        return Some((OverList::Cannot(why.to_string()), None));
+    }
+    let gap_y = ui.spacing().item_spacing.y;
+    let pitch = row_h + gap_y;
+    // Where row 0 is, scrolled off or not: `ui` starts at row `first`.
+    let top = ui.max_rect().top() - first as f32 * pitch;
+    let gap = insert_gap(p.y - top, pitch, row_h, n);
+    // In the space between two rows, on screen even at either end.
+    let y = (top + gap as f32 * pitch - gap_y / 2.0).clamp(shown.top() + 2.0, shown.bottom() - 2.0);
+    let (left, right) = (shown.left() + 4.0, shown.right() - 4.0);
+    let stroke = egui::Stroke::new(2.0_f32, LIVE);
+    let painter = ui.painter();
+    painter.line_segment([pos2(left, y), pos2(right, y)], stroke);
+    painter.circle_stroke(pos2(left, y), 3.0, stroke);
+    let all = egui::Rect::from_min_size(
+        pos2(shown.left(), top),
+        vec2(shown.width(), (n as f32 * pitch - gap_y).max(0.0)),
+    );
+    edge_scroll(ui, shown, all);
+    let let_go = ui.input(|i| i.pointer.any_released());
+    Some((OverList::Move, let_go.then_some(gap)))
 }
 
 /// Whether to open or close MY CRATES (`None`: leave it): it's open while a
@@ -232,7 +309,7 @@ impl TandemApp {
             egui::DragAndDrop::payload::<DragTracks>(ctx),
             ctx.pointer_latest_pos(),
         ) {
-            drag_label(ctx, &d, at);
+            drag_label(ctx, &d, at, self.ui.over_list.as_ref());
         }
     }
 
@@ -666,6 +743,7 @@ impl TandemApp {
     }
 
     fn tracks(&mut self, ui: &mut egui::Ui, view: &SessionView) {
+        self.ui.over_list = None;
         let shown = self.shown_decks();
         let src = self.ui.source.clone();
         let key = src.key();
@@ -908,6 +986,13 @@ impl TandemApp {
             );
             self.ui.scroll_to_sel = false;
         }
+        // A row of the DJ's own crate, dragged over its tracks, moves within
+        // it: only in the crate's own order (not sorted or searched).
+        let carried = egui::DragAndDrop::payload::<DragTracks>(ui.ctx())
+            .filter(|d| matches!(src, Source::Mine(_)) && d.from.as_deref() == Some(key.as_str()));
+        let off = reorder_off(sort, &self.ui.search);
+        let mut over_list = None;
+        let mut reorder: Option<(PathBuf, Option<PathBuf>, usize)> = None;
         let lib = self.library.clone();
         let lib = lib.lock();
         let list = lib.lists.get(&key);
@@ -925,6 +1010,7 @@ impl TandemApp {
             Sense::click()
         };
         scroll.show_rows(ui, row_h, n, |ui, range| {
+            let first = range.start;
             for i in range {
                 let Some(&idx) = self.ui.filtered.get(i) else {
                     continue;
@@ -951,7 +1037,11 @@ impl TandemApp {
                 let Some(row) = row else { continue };
                 let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), sense);
                 if let (Some(t), true) = (file, resp.drag_started()) {
-                    resp.dnd_set_drag_payload(DragTracks::row(t.path.clone(), row.title.clone()));
+                    resp.dnd_set_drag_payload(DragTracks::row(
+                        t.path.clone(),
+                        row.title.clone(),
+                        key.clone(),
+                    ));
                 }
                 let p = ui.painter_at(rect);
                 let selected = i == self.ui.sel_index;
@@ -1039,8 +1129,33 @@ impl TandemApp {
                     }
                 });
             }
+            let Some(d) = &carried else { return };
+            let Some((over, gap)) = reorder_over(ui, n, first, row_h, off.as_deref()) else {
+                return;
+            };
+            over_list = Some(over);
+            // Let go: the track, the one it now goes before (none: the end),
+            // and the row it was on.
+            let (Some(gap), Some(Ok(path)), Some(l)) = (gap, d.file_for(&[]), list) else {
+                return;
+            };
+            let path_at = |row: usize| (self.ui.filtered.get(row)).and_then(|&i| l.tracks.get(i));
+            let from = (0..n).find(|&r| path_at(r).is_some_and(|t| &t.path == path));
+            if let Some(from) = from {
+                let before = path_at(gap).map(|t| t.path.clone());
+                reorder = Some((path.clone(), before, moved_row(from, gap)));
+            }
         });
         drop(lib);
+        self.ui.over_list = over_list;
+        if let (Some((path, before, row)), Source::Mine(id)) = (reorder, &src) {
+            egui::DragAndDrop::clear_payload(ui.ctx());
+            library::move_in_crate(&self.library, *id, &path, before.as_deref());
+            // The track that moved is selected, where it is now, and the
+            // knob carries on from there.
+            self.ui.sel_index = row;
+            self.ui.browse_focus = BrowseFocus::Tracks;
+        }
         match to_crate {
             Some((Some(id), path)) => self.add_to_crate(id, vec![path]),
             Some((None, path)) => {
@@ -1083,6 +1198,7 @@ mod tests {
     use super::*;
     use crate::app::NotYours;
     use std::sync::Arc;
+    use tandem_core::config::LibrarySort;
 
     /// A track row dragged onto a crate on the left lands there when it's
     /// let go: the row hands over its file as it starts moving, and the
@@ -1123,6 +1239,7 @@ mod tests {
                                     resp.dnd_set_drag_payload(DragTracks::row(
                                         PathBuf::from("a.mp3"),
                                         "A".into(),
+                                        "folder:music".into(),
                                     ));
                                 }
                             }
@@ -1238,6 +1355,7 @@ mod tests {
                             title: "A".into(),
                             files: Arc::new(self.files.clone().into()),
                             owner: Some("Bob".into()),
+                            from: None,
                         };
                         egui::DragAndDrop::set_payload(ctx, drag);
                     }
@@ -1455,6 +1573,7 @@ mod tests {
             title: "A".into(),
             files: Arc::new(files.iter().map(PathBuf::from).collect::<Vec<_>>().into()),
             owner: None,
+            from: None,
         };
         let two = d(&["best.mp3", "other.mp3"]);
         assert_eq!(two.file_for(&[]), Some(Ok(&path("best.mp3"))));
@@ -1470,6 +1589,7 @@ mod tests {
             title,
             files,
             owner,
+            from: None,
         };
         assert_eq!(waiting.file_for(&have), None);
         waiting.files.set(vec![path("late.mp3")]).unwrap();
@@ -1546,5 +1666,270 @@ mod tests {
         assert!(down.iter().all(|o| *o < 301.0), "past the end: {down:?}");
         let up = scroll_to(pos2(60.0, 22.0));
         assert_eq!(*up.last().unwrap(), 0.0);
+    }
+
+    /// The other crate on the left, and the DJ's crate on show: `n` rows
+    /// in a scrolling list 100 points tall, drawn as the library draws them
+    /// (each row hands over its file with the crate's key when it's dragged,
+    /// and `reorder_over` runs after the rows).
+    struct CrateList {
+        ctx: egui::Context,
+        n: usize,
+        /// Why it can't be reordered as shown (sorted, searched).
+        off: Option<String>,
+        over: Option<OverList>,
+        /// The gap a row was let go at.
+        moved: Option<usize>,
+        /// Dropped on the other crate.
+        dropped: Vec<DragTracks>,
+        /// The insertion line drawn last frame, and its height.
+        line: Option<f32>,
+        no: bool,
+        offset: f32,
+    }
+
+    const OTHER_CRATE: egui::Pos2 = pos2(40.0, 20.0);
+    const LIST: egui::Rect = egui::Rect::from_min_max(pos2(200.0, 10.0), pos2(400.0, 110.0));
+    const ROW_H: f32 = 20.0;
+    /// ROW_H and egui's item spacing.
+    const PITCH: f32 = 23.0;
+
+    /// Where row `i` is on screen, `dy` into it, unscrolled.
+    fn row_at(i: usize, dy: f32) -> egui::Pos2 {
+        pos2(300.0, LIST.top() + i as f32 * PITCH + dy)
+    }
+
+    impl CrateList {
+        fn new(n: usize, off: Option<String>) -> Self {
+            let mut l = Self {
+                ctx: egui::Context::default(),
+                n,
+                off,
+                over: None,
+                moved: None,
+                dropped: Vec::new(),
+                line: None,
+                no: false,
+                offset: 0.0,
+            };
+            l.frame(vec![]);
+            l
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(600.0, 300.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let ctx = self.ctx.clone();
+            let n = self.n;
+            self.over = None;
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let other = egui::Rect::from_center_size(OTHER_CRATE, vec2(60.0, 20.0));
+                    let other = ui.put(other, egui::Button::new("📦 Gig"));
+                    self.dropped.extend(crate_drop(ui, &other));
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(LIST), |ui| {
+                        let carried = egui::DragAndDrop::payload::<DragTracks>(ctx)
+                            .filter(|d| d.from.as_deref() == Some("mine:1"));
+                        let off = self.off.clone();
+                        let out = egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show_rows(ui, ROW_H, n, |ui, range| {
+                                let first = range.start;
+                                for i in range {
+                                    let resp = ui
+                                        .allocate_exact_size(
+                                            vec2(200.0, ROW_H),
+                                            Sense::click_and_drag(),
+                                        )
+                                        .1;
+                                    if resp.drag_started() {
+                                        resp.dnd_set_drag_payload(DragTracks::row(
+                                            PathBuf::from(format!("{i}.mp3")),
+                                            format!("Track {i}"),
+                                            "mine:1".into(),
+                                        ));
+                                    }
+                                }
+                                carried
+                                    .and_then(|_| reorder_over(ui, n, first, ROW_H, off.as_deref()))
+                            });
+                        if let Some((over, gap)) = out.inner {
+                            self.over = Some(over);
+                            if gap.is_some() {
+                                self.moved = gap;
+                                egui::DragAndDrop::clear_payload(ctx);
+                            }
+                        }
+                        self.offset = out.state.offset.y;
+                    });
+                });
+            });
+            self.no = out.platform_output.cursor_icon == egui::CursorIcon::NotAllowed;
+            self.line = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points, stroke } if stroke.color == LIVE => {
+                    Some(points[0].y)
+                }
+                _ => None,
+            });
+        }
+
+        /// Press at `from` and move to each of `to` in turn, a frame each.
+        fn drag(&mut self, from: egui::Pos2, to: &[egui::Pos2]) {
+            self.frame(vec![egui::Event::PointerMoved(from)]);
+            self.frame(vec![button(from, true)]);
+            for p in to {
+                self.frame(vec![egui::Event::PointerMoved(*p)]);
+            }
+        }
+
+        fn let_go(&mut self, at: egui::Pos2) {
+            self.frame(vec![button(at, false)]);
+            self.frame(vec![]);
+        }
+    }
+
+    #[test]
+    fn a_crate_row_dragged_within_its_crate_shows_where_it_lands() {
+        // Track 1 down into the bottom half of track 3: below it.
+        let mut l = CrateList::new(4, None);
+        l.drag(
+            row_at(1, 10.0),
+            &[row_at(1, 16.0), row_at(2, 10.0), row_at(3, 15.0)],
+        );
+        assert_eq!(l.over, Some(OverList::Move));
+        let line = l.line.expect("no insertion line");
+        // In the space between track 3 and the end.
+        assert!(
+            (line - (LIST.top() + 4.0 * PITCH - 1.5)).abs() < 0.01,
+            "{line}"
+        );
+        assert!(l.moved.is_none(), "moved before it was let go");
+        l.let_go(row_at(3, 15.0));
+        assert_eq!(l.moved, Some(4));
+        assert_eq!(moved_row(1, 4), 3);
+        assert!(l.dropped.is_empty(), "it went in the other crate too");
+        assert!(l.line.is_none() && l.over.is_none(), "still showing after");
+        assert!(egui::DragAndDrop::payload::<DragTracks>(&l.ctx).is_none());
+
+        // Track 2 up into the top half of track 0: first. The line is in
+        // view at the very top, above the first row (the list draws 3
+        // points past its edges).
+        let mut l = CrateList::new(4, None);
+        l.drag(
+            row_at(2, 10.0),
+            &[row_at(2, 4.0), row_at(1, 10.0), row_at(0, 5.0)],
+        );
+        let line = l.line.expect("no insertion line");
+        assert!((line - (LIST.top() - 3.0 + 2.0)).abs() < 0.01, "{line}");
+        l.let_go(row_at(0, 5.0));
+        assert_eq!(l.moved, Some(0));
+        assert_eq!(moved_row(2, 0), 0);
+
+        // Below the last track, in the list's empty space: the end.
+        let mut l = CrateList::new(2, None);
+        l.drag(row_at(0, 10.0), &[row_at(0, 16.0), pos2(300.0, 90.0)]);
+        l.let_go(pos2(300.0, 90.0));
+        assert_eq!(l.moved, Some(2));
+    }
+
+    #[test]
+    fn a_crate_sorted_or_searched_cant_be_reordered_and_says_why() {
+        let sorted = Some(LibrarySort {
+            column: SortColumn::Bpm,
+            descending: false,
+        });
+        for off in [reorder_off(sorted, ""), reorder_off(None, "daft")] {
+            let why = off.clone().unwrap();
+            let mut l = CrateList::new(4, off);
+            l.drag(
+                row_at(1, 10.0),
+                &[row_at(1, 16.0), row_at(2, 10.0), row_at(3, 15.0)],
+            );
+            assert_eq!(l.over, Some(OverList::Cannot(why)));
+            assert!(l.no, "the pointer doesn't say no");
+            assert!(l.line.is_none(), "an insertion line while it can't move");
+            l.let_go(row_at(3, 15.0));
+            assert_eq!(l.moved, None);
+        }
+    }
+
+    #[test]
+    fn a_crate_row_still_goes_in_another_crate() {
+        let mut l = CrateList::new(4, None);
+        l.drag(
+            row_at(2, 10.0),
+            &[
+                row_at(2, 16.0),
+                pos2(250.0, 60.0),
+                pos2(150.0, 40.0),
+                OTHER_CRATE,
+            ],
+        );
+        assert!(l.over.is_none() && l.line.is_none(), "{:?}", l.over);
+        l.let_go(OTHER_CRATE);
+        assert_eq!(l.moved, None);
+        let d = l.dropped.pop().expect("the other crate didn't get it");
+        assert_eq!(d.file_for(&[]), Some(Ok(&PathBuf::from("2.mp3"))));
+    }
+
+    #[test]
+    fn a_crate_row_held_at_the_bottom_scrolls_the_list_to_the_end() {
+        let mut l = CrateList::new(50, None);
+        let bottom = pos2(300.0, LIST.bottom() - 3.0);
+        l.drag(row_at(0, 10.0), &[row_at(0, 16.0), row_at(2, 10.0)]);
+        assert_eq!(l.offset, 0.0);
+        let mut offsets = Vec::new();
+        for _ in 0..200 {
+            l.frame(vec![egui::Event::PointerMoved(bottom)]);
+            offsets.push(l.offset);
+        }
+        let end = 50.0 * PITCH - 3.0 - LIST.height();
+        assert!(offsets[5] > 0.0, "it didn't scroll");
+        assert!(offsets.iter().all(|o| *o <= end + 0.01), "past the end");
+        assert!((l.offset - end).abs() < 0.01, "{}", l.offset);
+        l.let_go(bottom);
+        assert_eq!(l.moved, Some(50));
+    }
+
+    #[test]
+    fn rows_part_at_the_middle_of_a_row() {
+        // Rows 20 tall, 23 apart.
+        let gap = |y| insert_gap(y, PITCH, ROW_H, 4);
+        assert_eq!(gap(-5.0), 0);
+        assert_eq!(gap(0.0), 0);
+        assert_eq!(gap(9.9), 0);
+        assert_eq!(gap(10.0), 1);
+        assert_eq!(gap(22.0), 1);
+        assert_eq!(gap(23.0 + 9.0), 1);
+        assert_eq!(gap(3.0 * 23.0 + 15.0), 4);
+        assert_eq!(gap(500.0), 4);
+        assert_eq!(insert_gap(5.0, PITCH, ROW_H, 0), 0);
+    }
+
+    #[test]
+    fn the_reason_names_the_sort_and_the_search() {
+        let by = |column| {
+            Some(LibrarySort {
+                column,
+                descending: true,
+            })
+        };
+        assert_eq!(reorder_off(None, ""), None);
+        assert_eq!(reorder_off(None, "  "), None);
+        let sorted = reorder_off(by(SortColumn::Key), "").unwrap();
+        assert!(
+            sorted.contains("sorted by KEY") && sorted.contains("click KEY"),
+            "{sorted}"
+        );
+        let searched = reorder_off(None, "daft").unwrap();
+        assert!(searched.contains("searching"), "{searched}");
+        let both = reorder_off(by(SortColumn::Title), "daft").unwrap();
+        assert!(both.contains("TITLE") && both.contains("search"), "{both}");
     }
 }

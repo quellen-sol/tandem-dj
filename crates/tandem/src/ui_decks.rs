@@ -1219,6 +1219,7 @@ impl TandemApp {
             title: track_names(dv).0,
             files: s.kept_files(id),
             owner: s.track_owner(id),
+            from: None,
         };
         drop(s);
         egui::DragAndDrop::set_payload(ctx, drag);
