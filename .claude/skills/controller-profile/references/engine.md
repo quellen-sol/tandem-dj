@@ -59,8 +59,9 @@ jumps), `HotCueClear { slot }`, `LoopIn`, `LoopOut`, `Reloop`,
 16, 32 beats), `Roll { size }` (hold; index into 1/16, 1/8, ¼, ½, 1, 2, 4, 8
 beats), `Tempo`, `TempoShift`, `Volume`, `Eq { band }` (0 low, 1 mid,
 2 high), `Trim`, `Filter` (0.5 is off), `Pfl` (headphone cue, toggles),
-`JogPlatter`, `JogEdge`, `Jog`, `JogTouch`, `BendDown`, `BendUp` (hold), `Load`,
-`Eject`,
+`JogPlatter`, `JogEdge`, `Jog`, `JogTouch`, `Vinyl` (a VINYL button: the
+deck's vinyl mode on or off, lit while on), `BendDown`, `BendUp` (hold),
+`Load`, `Eject`,
 `PadMode { mode }` (`HotCues`, `BeatLoops`, `Rolls`), `DeckSelect` (a
 message saying a side now plays this deck, see "Deck layers").
 
@@ -94,8 +95,7 @@ example; DESIGN.md's "Controller effects" has the rules.
 
 Tandem has **no** control for: pad FX and Merge FX, a master FX bank, an
 absolute BEATS knob (SB2's SHIFT + LEVEL), sampler, slicer, beat jump, key
-lock and key shift, slip, reverse/censor, tempo range, quantize, a
-vinyl-mode button (vinyl is a setting in the mapping), loop-size or
+lock and key shift, slip, reverse/censor, tempo range, quantize, loop-size or
 beat-jump encoders, track skip, mic, booth, crossfader curve or assign
 switches, stems, waveform zoom, view/panel buttons. Leave these unmapped and
 list them in the notes.

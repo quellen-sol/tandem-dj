@@ -718,10 +718,15 @@ impl TandemApp {
         .response
         .on_hover_text("SHIFT + PITCH BEND −/+ on the Denon SC Live 4 changes one deck's, as does the range beside each tempo slider. The tempo never moves for it.");
         ui.horizontal(|ui| {
-            changed |= ui
-                .checkbox(&mut engine.mapping.vinyl, "Vinyl mode")
-                .on_hover_text("Touching the top of the jog wheel holds the record, so you can scratch. Off: the jog only nudges.")
-                .changed();
+            let mut vinyl = engine.mapping.vinyl;
+            if ui
+                .checkbox(&mut vinyl, "Vinyl mode")
+                .on_hover_text("Touching the top of the jog wheel holds the record, so you can scratch. Off: the jog only nudges. Ticking or unticking it sets every deck, and every deck starts this way; a deck's VINYL button, on the controller or on the deck, changes that deck alone.")
+                .changed()
+            {
+                engine.set_vinyl_all(vinyl);
+                changed = true;
+            }
             ui.label("Scratch speed");
             changed |= ui
                 .add(egui::Slider::new(&mut engine.mapping.scratch_sensitivity, 0.25..=4.0).logarithmic(true))

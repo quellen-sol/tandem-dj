@@ -1015,6 +1015,7 @@ impl TandemApp {
                         .strong()
                         .color(col),
                 );
+                self.vinyl_button(ui, d);
                 if let Some(by) = view.name_of(st.last_touch) {
                     ui.label(
                         RichText::new(format!("last touched by {by}"))
@@ -1104,6 +1105,7 @@ impl TandemApp {
                         .strong()
                         .color(col),
                 );
+                self.vinyl_button(ui, d);
                 fx_tag(ui, d, &st);
                 let names = ui.available_width() - 136.0;
                 ui.allocate_ui_with_layout(
@@ -1223,6 +1225,31 @@ impl TandemApp {
 
     /// GRID (opens the beatgrid editor) and the bar.beat readout, laid out
     /// right to left.
+    /// VINYL: the deck's vinyl mode (`MidiEngine::vinyl`), lit while it's
+    /// on. The controller's VINYL button changes the same, so this shows it
+    /// too. This booth's own: the room never sees it.
+    fn vinyl_button(&mut self, ui: &mut egui::Ui, d: usize) {
+        let deck = d as u8;
+        let on = self.midi.engine.lock().vinyl(deck);
+        let fill = if on {
+            AMBER.gamma_multiply(0.55)
+        } else {
+            Color32::from_gray(50)
+        };
+        let tip = if on {
+            "Vinyl mode on: a hand on top of the jog wheel holds the record, so you can scratch. Click, or press VINYL on the controller, to only nudge with it. Just this deck, and just you."
+        } else {
+            "Vinyl mode off: the jog wheel only nudges (searches while paused), hand on top or not. Click, or press VINYL on the controller, to scratch with it. Just this deck, and just you."
+        };
+        if ui
+            .add(egui::Button::new(RichText::new("VINYL").small().strong()).fill(fill))
+            .on_hover_text(tip)
+            .clicked()
+        {
+            self.midi.engine.lock().set_vinyl(deck, !on);
+        }
+    }
+
     fn grid_button(&mut self, ui: &mut egui::Ui, d: usize, st: &DeckState, pos: f64) {
         let editing = &mut self.ui.grid_edit[d];
         // Ejected: nothing to edit, nor on the next track unasked.

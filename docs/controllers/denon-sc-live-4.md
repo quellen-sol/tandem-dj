@@ -1,6 +1,6 @@
 # Denon SC Live 4: deck layers and jog wheels
 
-**Status:** DECK confirmed on a unit on 2026-11-24 by a DJ's DECK button check (v0.15.1, report [6]): it leaves deck switching to the software. Researched 2026-11-23, when an owner reported that DECK "doesn't work" in Tandem and that "the controller handles the deck switching". Built-in preset "Denon SC Live 4" since v0.11.11; decks C and D since preset 14; KEY LOCK / KEY SYNC, SHIFT + PITCH BEND tempo ranges and the Sweep FX buttons since preset 15 (2026-11-28, asked for by an owner, not yet tried on a unit).
+**Status:** DECK confirmed on a unit on 2026-11-24 by a DJ's DECK button check (v0.15.1, report [6]): it leaves deck switching to the software. Researched 2026-11-23, when an owner reported that DECK "doesn't work" in Tandem and that "the controller handles the deck switching". Built-in preset "Denon SC Live 4" since v0.11.11; decks C and D since preset 14; KEY LOCK / KEY SYNC, SHIFT + PITCH BEND tempo ranges and the Sweep FX buttons since preset 15 (2026-11-28, asked for by an owner, not yet tried on a unit); VINYL since preset 16 (2026-12-11, asked for by an owner, not yet tried on a unit).
 
 This covers DECK, the jog wheel screens' deck number and mixer channels 3 and 4 (what decks C and D need), [the jog wheels](#the-jog-wheels), whose turn the sources disagree about and nobody has recorded yet, and [KEY LOCK, tempo ranges and Sweep FX](#key-lock-tempo-ranges-and-sweep-fx-preset-15). The rest of the map is in the preset's comments in `crates/tandem-core/src/mapping.rs` (`denon_sc_live_4`). Status bytes are written as sent (`94 1F` = note 0x1F on MIDI channel 5). Tandem's `Trigger` channel is the status byte's low digit.
 
@@ -73,7 +73,7 @@ Researched 2026-11-24, when an owner's wheels went wrong after they learned them
 | Turn, as Mixxx has it | the wheel's position in 14 bits: coarse `B4 11`, then fine `B4 31` (right `B5`), coming round at 16384 | **conflict**: read in a mapping "tested on the hardware with Engine OS 5.0.4" | [1] |
 | Platter and edge | one message for both: both mappings tell them apart by the touch note alone | read in mappings | [1] [2] |
 | Ticks in a turn | 1000 in Mixxx's mapping (a figure it shares with its Prime 4 and Prime GO mappings); nothing in Traktor's | inferred | [1] [3] |
-| VINYL | note `0x23`, a button whose state the software keeps (Mixxx also lights it) | read in mappings; no Tandem control | [1] [2] |
+| VINYL | note `0x23`, a button whose state the software keeps (Mixxx also lights it) | read in mappings; `Target::Vinyl` since preset 16 | [1] [2] |
 
 - **Mixxx** [1]: `inputWheelMSB` on `B4 11` keeps the coarse half and `inputWheelLSB` on `B4 31` puts the two together; its comment: "the controller reports the absolute position of the wheel with 14-bit precision". Touch is note 0x21, the turn scratches while it's held and VINYL is on and nudges otherwise. Its manual page: "Turn the outer edge of the jog wheel to nudge". The comment and the arithmetic are the Prime 4 mapping's [3], but the numbers aren't (0x37 / 0x4D there), which suggests they were found on an SC Live 4.
 - **Traktor** [2]: "Jog Turn Deck A" is CC 0x36 on channel 5 as an encoder in 7Fh/01h mode, and "Jog Touch Deck A" note 0x21. Traktor's jog turn takes an encoder that counts, as far as we know, so a wheel that only says where it is couldn't have been mapped there.
@@ -86,6 +86,7 @@ Researched 2026-11-24, when an owner's wheels went wrong after they learned them
 - **DECK** (`94 1F` / `95 1F`): `Target::DeckSelect` for both of the side's decks, so each press goes to the other one. The side's controls, LOAD and SHIFT + LOAD (`Target::Eject`, a SHIFT + binding on LOAD's note) included, are `Binding::layered`. Each side starts on A or B when Tandem connects: the unit gives no state to ask for.
 - **Mixer channels 3 and 4** are decks C and D's.
 - **Jog wheel screens:** `Mapping::deck_displays`, sent as Mixxx sends them, without its start-up SysEx.
+- **VINYL** (`94 23` / `95 23`, since preset 16): `Target::Vinyl`, layered like the side's other controls, so a press turns vinyl mode on or off for the deck the side is on, and for no other. The unit keeps no state for it, so Tandem keeps each deck's: every deck starts as Settings → Controller → **Vinyl mode** says. Lit 127 while on and 1 (dim) while off, as the other buttons; those values are the unit's other buttons', not seen for VINYL. With it off, a hand on top holds nothing: the wheel bends a playing deck and searches a paused one, as Mixxx's mapping does.
 - **DECK's light:** sent like the other buttons' (127 on C or D, 1 on A or B), in case there is one.
 
 ## KEY LOCK, tempo ranges and Sweep FX (preset 15)
