@@ -114,6 +114,14 @@ fn edge_scroll(ui: &egui::Ui, shown: egui::Rect, all: egui::Rect) {
     }
 }
 
+/// Whether `d` is a row of the list on show (`src`) that can move within
+/// it: only the DJ's own crates are reordered by hand. Folders, Serato
+/// crates, Shared with me, All Music and the room's lists never are, and a
+/// deck's track never moves a row.
+fn moves_within(src: &Source, d: &DragTracks) -> bool {
+    matches!(src, Source::Mine(_)) && d.from.as_deref() == Some(src.key().as_str())
+}
+
 /// The gap a track dragged to `y` would go into, in a list of `n` rows
 /// `pitch` apart (`row_h` tall), with `y` measured from the top of the
 /// first row: 0 is above the first row, `n` below the last. Over a row,
@@ -988,8 +996,8 @@ impl TandemApp {
         }
         // A row of the DJ's own crate, dragged over its tracks, moves within
         // it: only in the crate's own order (not sorted or searched).
-        let carried = egui::DragAndDrop::payload::<DragTracks>(ui.ctx())
-            .filter(|d| matches!(src, Source::Mine(_)) && d.from.as_deref() == Some(key.as_str()));
+        let carried =
+            egui::DragAndDrop::payload::<DragTracks>(ui.ctx()).filter(|d| moves_within(&src, d));
         let off = reorder_off(sort, &self.ui.search);
         let mut over_list = None;
         let mut reorder: Option<(PathBuf, Option<PathBuf>, usize)> = None;
@@ -1931,5 +1939,68 @@ mod tests {
         assert!(searched.contains("searching"), "{searched}");
         let both = reorder_off(by(SortColumn::Title), "daft").unwrap();
         assert!(both.contains("TITLE") && both.contains("search"), "{both}");
+    }
+
+    #[test]
+    fn only_a_row_of_the_djs_own_crate_moves_within_it() {
+        let serato = tandem_core::serato::SeratoCrate {
+            name: "Peak".into(),
+            file: PathBuf::from("Subcrates/Peak.crate"),
+            root: PathBuf::from("/"),
+        };
+        let lists = [
+            Source::All,
+            Source::Room,
+            Source::Shared,
+            Source::Folder(PathBuf::from("music")),
+            Source::Crate(serato),
+            Source::Live { owner: 7, id: 1 },
+            Source::Mine(1),
+        ];
+        for src in &lists {
+            let row = DragTracks::row(PathBuf::from("a.mp3"), "A".into(), src.key());
+            assert_eq!(
+                moves_within(src, &row),
+                *src == Source::Mine(1),
+                "{}",
+                src.key()
+            );
+        }
+        // A row of another crate, or a deck's track, over this crate.
+        let mine = Source::Mine(1);
+        let other = DragTracks::row(PathBuf::from("a.mp3"), "A".into(), Source::Mine(2).key());
+        assert!(!moves_within(&mine, &other));
+        let deck = DragTracks {
+            title: "A".into(),
+            files: Arc::new(vec![PathBuf::from("a.mp3")].into()),
+            owner: None,
+            from: None,
+        };
+        assert!(!moves_within(&mine, &deck));
+    }
+
+    #[test]
+    fn the_label_by_the_pointer_says_it_moves_or_why_not() {
+        let d = DragTracks::row(PathBuf::from("a.mp3"), "Track A".into(), "mine:1".into());
+        let why = reorder_off(None, "daft").unwrap();
+        let ctx = egui::Context::default();
+        let label = |over: Option<OverList>| {
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                drag_label(ctx, &d, pos2(100.0, 100.0), over.as_ref());
+            });
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(label(None), "📦 Track A");
+        assert_eq!(label(Some(OverList::Move)), "↕ Track A");
+        assert_eq!(
+            label(Some(OverList::Cannot(why.clone()))),
+            format!("✖ Track A\n{why}")
+        );
     }
 }
