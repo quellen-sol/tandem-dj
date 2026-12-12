@@ -814,12 +814,48 @@ In a room with two DJs:
 19. Load a track with saved hot cues: does the other booth get them? Does the broadcast stream (and broadcast view) behave as before, with no window or flag?
 20. In the other booth, load the same track from its own library: does it bring that booth's hot cues? Change one there: are they saved in that booth, and not in the first until it changes one too?
 
-## Not released yet
+### v0.17.3
 
+Two stories asked for by an owner: a VINYL button on every deck ([#5](https://github.com/quellen-sol/tandem-dj/issues/5)) and the SC Live 4's crossfader assign arrows ([#6](https://github.com/quellen-sol/tandem-dj/issues/6)).
+
+- **VINYL on every deck: scratch or nudge.** Each deck has its own vinyl mode. On, a hand on top of the jog wheel holds the record, as before; off, the wheel only bends a playing track or searches a paused one. It's this DJ's own setting: the room never sees it.
+  - A **VINYL** toggle beside each deck's name on screen (two-deck and four-deck views), lit while it's on.
+  - **Denon SC Live 4:** VINYL (note 0x23 on each side's channel) works the deck the side is on, lit while on and dim while off.
+  - **Hercules Inpulse 200 MK2:** SHIFT + LOOP is VINYL; LOOP shows it while SHIFT is held.
+  - **DDJ-FLX6: not bound.** It has no button labelled VINYL, and the message for its vinyl toggle (under JOG CUTTER, by Pioneer's diagram) isn't known. **Learn** "Deck A · VINYL" (and B to D) onto any button meanwhile.
+  - **Settings → Controller → Vinyl mode** still sets all four decks, and is where every deck starts when Tandem starts or a controller connects.
+  - **Learn** has VINYL for any controller, in each deck's jog group.
 - **The crossfader assign arrows on the Denon SC Live 4.** The arrows below each mixer channel put it on the crossfader's left, its right or THRU, for the whole room, like ◀ • ▶ on screen, and Tandem sends them the room's choice for their lights. The messages are Mixxx's reading (note 0x0F on channels 1 to 4, the value saying where), which it copied from its Prime 4 mapping: not yet tried on a unit. Saved SC Live 4 mappings pick it up (preset 16), unless the DJ put something else on those notes.
 - **Learn** has the crossfader assign for any controller, in each deck's channel group: **◀** and **▶** for a button on each side (pressed again on the side the channel is on: THRU), lit for the side, or **◀ • ▶ in one** for a switch that says where it is.
+- Preset 16 brings both: saved SC Live 4 mappings pick up VINYL and the crossfader assigns, and saved Inpulse 200 MK2 mappings VINYL, except on a control the DJ has put something else on.
+- Protocol version 21, as v0.17.2: v0.17.3 and v0.17.2 can share a room.
 
-### Test plan for the crossfader assign on the SC Live 4
+**Nothing in v0.17.3 has been tried on hardware.** VINYL and the crossfader assign arrows were checked with the unit tests only; the on-screen VINYL toggle was built in CI (the Windows build and its self-test) but nobody has seen it running. The arrows' MIDI messages are a guess: Mixxx's SC Live 4 mapping, which copied them from its Prime 4 mapping, where the control is a three-position switch.
+
+#### Test plan for VINYL
+
+On the SC Live 4, in computer mode:
+
+1. Start Tandem with **Settings → Controller → Vinyl mode** ticked. Are both VINYL buttons lit, and every deck's **VINYL** on screen?
+2. Press VINYL on the left side: do deck A's VINYL on screen and the button go dim (dim, not dark)? Touch the top of the left wheel while A plays: does it carry on playing, and does turning it bend the speed? Paused, does turning it search?
+3. Press it again: lit, and does a hand on top hold the record and scratch again?
+4. Switch the left side to deck C with DECK: does VINYL show C's mode, and does pressing it change C alone? The right side: B and D alone?
+5. Click **VINYL** beside a deck's name on screen: does the unit's button follow?
+6. Untick and tick **Vinyl mode** in Settings: do all four decks follow? Unplug and plug the unit back in: does every deck start as the setting says?
+
+On the Inpulse 200 MK2:
+
+7. Hold SHIFT: is LOOP lit (vinyl mode on)? Press SHIFT + LOOP on the left: does deck A's **VINYL** on screen go dark, and LOOP with it while SHIFT is held? Touch the top while A plays: no stop under the hand, and turning bends? SHIFT + LOOP again turns it back on; the right side's works deck B alone.
+
+On the DDJ-FLX6:
+
+8. **Learn** "Deck A · VINYL" onto a spare button: does it toggle deck A's vinyl mode? With Settings → Controller open, press JOG CUTTER and SHIFT + JOG CUTTER and note what **Last message** says, so the preset can bind it.
+
+In a room with two DJs:
+
+9. Turn VINYL off on one booth's deck A: does the other booth's deck A keep its own mode?
+
+#### Test plan for the crossfader assign on the SC Live 4
 
 On the SC Live 4, in computer mode before opening Tandem, with Settings → Controller open:
 
