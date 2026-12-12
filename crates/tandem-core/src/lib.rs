@@ -24,6 +24,7 @@
 //!   controller mappings, the step-by-step setup that writes one, and the
 //!   checks that find out what a controller's DECK buttons and jog wheels
 //!   send ([`wheel`]: how a jog wheel's messages read).
+//! * [`filter`] — the library's filter: a BPM range and Camelot keys.
 //! * [`session`] — glue the UI talks to.
 
 pub mod analysis;
@@ -33,6 +34,7 @@ pub mod config;
 pub mod deck_check;
 pub mod drop_match;
 pub mod files;
+pub mod filter;
 pub mod fx;
 pub mod grid;
 pub mod jog_check;
