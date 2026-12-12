@@ -1,6 +1,6 @@
 # Hercules DJControl Inpulse 200 MK2
 
-**Status:** researched, not yet tried on the unit. Researched 2026-11-20. Built-in preset "Hercules DJControl Inpulse 200 MK2" since v0.11.17.
+**Status:** researched, not yet tried on the unit. Researched 2026-11-20. Built-in preset "Hercules DJControl Inpulse 200 MK2" since v0.11.17; SHIFT + LOOP is VINYL since preset 16.
 
 A two-deck beginner controller from 2023: per deck a touch-sensitive jog wheel, PLAY, CUE, SYNC, SHIFT, a LOOP button with ½ and X2, a tempo fader, four pads with two mode buttons (HOT CUE and STEMS, and with SHIFT: FX and SAMPLER), and a mixer channel with GAIN, a two-band EQ (HIGH, LOW), FILTER, a headphone-cue button and a volume fader. In the middle: the BROWSER knob, ASSIST./PREP., MASTER and HEADPHONES volume knobs, a MASTER monitoring button, BEATMATCH GUIDE and the crossfader. It has a built-in four-channel sound card.
 
@@ -58,7 +58,7 @@ The design questions:
 | SHIFT + SYNC | `94 05` | 7F / 00 | `SyncOff` (what Serato does with it, [1] p.8) | single source | [7]; [8] p.5 and [9] agree |
 | SHIFT | `91 04` | 7F / 00 | left unmapped: SHIFT changes the messages by itself | single source | [4]; [8] p.3 and [10] agree |
 | LOOP | `91 03` | 7F / 00 | `BeatLoop` 4 beats (see "What Tandem can't do") | confirmed | [4] [5] [7] |
-| SHIFT + LOOP (VINYL) | `94 03` | 7F / 00 | no Tandem control (vinyl mode is a setting in the mapping) | confirmed | [4] [5] [7] |
+| SHIFT + LOOP (VINYL) | `94 03` | 7F / 00 | `Vinyl` (since preset 16): the deck's vinyl mode on or off | confirmed | [4] [5] [7] |
 | ½ | `91 09` | 7F / 00 | `LoopHalve` | confirmed (message); the function follows the panel label, see Conflicts | [4] [7] |
 | X2 | `91 0A` | 7F / 00 | `LoopDouble` | confirmed (message) | [4] [7] |
 | SHIFT + ½ (IN) | `94 09` | 7F / 00 | `LoopIn` | single source | [4]; [8] p.5 and [9] agree |
@@ -139,7 +139,7 @@ Two sources drive an MK2's lights ([5] on Windows, [7] tested on an MK2 and an I
 | CUE | `91 06` | 7F / 00 | software | driven: lit while paused on a track or cueing | single source | [7]; [4] declares it; [8] p.18 |
 | SYNC | `91 05` | 7F / 00 | software | driven: lit while synced | confirmed | [5] [7]; [4] declares it; [8] p.18 |
 | LOOP | `91 03` | 7F / 00 | software | driven: lit while a 4-beat loop plays | confirmed | [5] [7]; [4] declares it |
-| SHIFT + LOOP (shown while SHIFT is held; other software shows vinyl mode there) | `94 03` | 7F / 00 | software | not driven | confirmed | [5] [7]; [1] p.14 |
+| SHIFT + LOOP (shown while SHIFT is held; other software shows vinyl mode there) | `94 03` | 7F / 00 | software | driven: lit while the deck's vinyl mode is on | confirmed | [5] [7]; [1] p.14 |
 | ½ | `91 09` | 7F / 00 | software | not driven (halving has no state) | single source | [7]; [4] declares it; [8] p.18 |
 | X2 | `91 0A` | 7F / 00 | software | not driven | single source | [7]; [4] declares it (deck 1); [8] p.18 |
 | SHIFT + ½ / X2 (IN, OUT), shown while SHIFT is held | `94 09`, `94 0A` | 7F / 00 | software | driven: lit while looping (IN also while waiting for OUT) | inferred | [8] p.20 |
@@ -187,7 +187,7 @@ Two sources drive an MK2's lights ([5] on Windows, [7] tested on an MK2 and an I
 ## What Tandem can't do with this unit yet
 
 - **A LOOP button that exits any loop.** The unit's LOOP turns a loop of the current size on and off. Tandem has `BeatLoop` (a 4-beat loop; pressed again at 4 beats it exits, at another size it goes back to 4 beats) and `Reloop` (exit, or re-enter the last loop; does nothing before the first loop). LOOP is bound to `BeatLoop` 4, like the auto-loop on the other presets. So after ½ or X2 the first press of LOOP returns to 4 beats and the second exits, and the LOOP light is lit only at 4 beats. A "loop on/off" target would fix both.
-- **STEMS, FX and SAMPLER pads, SHIFT + PLAY, ASSIST./PREP., BEATMATCH GUIDE, vinyl-mode button, SHIFT + jog search, the SHIFT layer of the mixer:** no Tandem function.
+- **STEMS, FX and SAMPLER pads, SHIFT + PLAY, ASSIST./PREP., BEATMATCH GUIDE, SHIFT + jog search, the SHIFT layer of the mixer:** no Tandem function.
 - **Only four hot cues per deck, and no beat-loop or roll pads.** Offered, not done: the STEMS pads (`96 10`-`96 13`) could be beat loops of 1, 2, 4 and 8 beats (what the MK1's second pad mode did) and the SAMPLER pads (`96 30`-`96 33`) loop rolls. That's repurposing labelled pads, so it's the user's call.
 - **One jog resolution for ring and top** (see above); no per-binding scale.
 - **Lights on the SHIFT layer, the browser ring and the guide arrows** (see "Lights Tandem doesn't drive yet").
@@ -213,7 +213,8 @@ Close DJUCED, Serato and any other DJ software first. Steps marked **(preset)** 
 14. Turn MASTER and HEADPHONES with Tandem playing through the controller: the level should change once, not twice as fast, and Settings → Controller should say the controller sets those levels itself. Tell us the sound card's name as Windows shows it in Tandem's audio settings.
 15. Lights: which of these come on by themselves and which stay dark: the HOT CUE / STEMS mode buttons (press each, and SHIFT + each), MASTER, BEATMATCH GUIDE, the green tempo-centre light? Do PLAY, CUE, SYNC and the hot cue pads go dark while SHIFT is held (expected)? Does anything stay lit after Tandem closes?
 16. Headphones: with the master on the unit's outputs 1/2 and the headphones on its 3/4 (Settings → Audio), put **phones: cue ↔ master** on screen fully to cue, cue deck A with its fader down and play deck B with its fader up. The headphones should play deck A only. Then press the unit's MASTER button: does deck B come into the headphones too? (That says whether the unit belongs on Tandem's list of controllers that mix their own headphones.)
-17. If anything is dead: run `tandem.exe --midi-monitor 30` with Tandem closed, press the dead control with and without SHIFT, and send the output.
+17. Hold SHIFT: LOOP is lit (vinyl mode starts on). Press SHIFT + LOOP on the left: deck A's **VINYL** on screen goes dark, and so does LOOP while SHIFT is held. Touch the top while deck A plays: it no longer stops under the hand, and turning it bends the speed. SHIFT + LOOP again turns it back on; the right side's works deck B alone. **(preset)**
+18. If anything is dead: run `tandem.exe --midi-monitor 30` with Tandem closed, press the dead control with and without SHIFT, and send the output.
 
 ## Sources
 

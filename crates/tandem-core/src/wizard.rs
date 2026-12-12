@@ -2651,7 +2651,11 @@ mod tests {
 
     #[test]
     fn a_hercules_with_four_pads_and_a_backwards_tempo_fader_is_learned_as_its_preset() {
-        let preset = builtin_preset("DJControl Inpulse 200 MK2").unwrap();
+        let mut preset = builtin_preset("DJControl Inpulse 200 MK2").unwrap();
+        // (The setup doesn't ask for VINYL: Learn maps it.)
+        preset
+            .bindings
+            .retain(|b| !matches!(b.target, Target::Vinyl { .. }));
         let setup = Setup {
             pads: 4,
             ..Setup::default()
@@ -2739,14 +2743,15 @@ mod tests {
     /// Traktor's mapping has it.
     fn sc_live_4_on_four_decks() -> Mapping {
         let mut m = builtin_preset("SC LIVE 4").unwrap();
-        // (The setup doesn't ask for KEY LOCK, the Sweep FX buttons or the
-        // crossfader assign: Learn maps them.)
+        // (The setup doesn't ask for KEY LOCK, VINYL, the Sweep FX buttons
+        // or the crossfader assign: Learn maps them.)
         m.bindings.retain(|b| {
             !b.rel.is_position()
                 && !matches!(
                     b.target,
                     Target::KeyLockOrSync { .. }
                         | Target::KeySyncOff { .. }
+                        | Target::Vinyl { .. }
                         | Target::SweepFx { .. }
                         | Target::XfAssign { .. }
                 )

@@ -276,6 +276,14 @@ pub enum Target {
     JogTouch {
         deck: u8,
     },
+    /// VINYL: the deck's vinyl mode on or off (see
+    /// [`MidiEngine::vinyl`]). On, a hand on top of the jog wheel holds the
+    /// record and turning it scratches; off, the wheel only nudges a
+    /// playing deck and searches a paused one. Each deck has its own, and
+    /// it's this booth's: the room never sees it. Lit while it's on.
+    Vinyl {
+        deck: u8,
+    },
     BendDown {
         deck: u8,
     },
@@ -444,6 +452,9 @@ impl Target {
             }
             Target::JogEdge { deck: d } => format!("Deck {} · Jog wheel, edge (nudge)", deck(d)),
             Target::JogTouch { deck: d } => format!("Deck {} · Jog wheel touch (scratch)", deck(d)),
+            Target::Vinyl { deck: d } => {
+                format!("Deck {} · VINYL (scratch or nudge)", deck(d))
+            }
             Target::BendDown { deck: d } => format!("Deck {} · Pitch bend −", deck(d)),
             Target::BendUp { deck: d } => format!("Deck {} · Pitch bend +", deck(d)),
             Target::Load { deck: d } => format!("Deck {} · Load selected track", deck(d)),
@@ -539,6 +550,7 @@ impl Target {
             | JogPlatter { deck }
             | JogEdge { deck }
             | JogTouch { deck }
+            | Vinyl { deck }
             | BendDown { deck }
             | BendUp { deck }
             | Load { deck }
@@ -646,7 +658,9 @@ impl Target {
         use Target::*;
         match self {
             Shift => Part::Shift,
-            JogTouch { .. } | Jog { .. } | JogPlatter { .. } | JogEdge { .. } => Part::Jog,
+            JogTouch { .. } | Jog { .. } | JogPlatter { .. } | JogEdge { .. } | Vinyl { .. } => {
+                Part::Jog
+            }
             Play { .. }
             | Cue { .. }
             | BackToStart { .. }
@@ -734,6 +748,7 @@ impl Target {
             v.push(Target::JogPlatter { deck: d });
             v.push(Target::JogEdge { deck: d });
             v.push(Target::Jog { deck: d });
+            v.push(Target::Vinyl { deck: d });
             v.push(Target::Play { deck: d });
             v.push(Target::Cue { deck: d });
             v.push(Target::Sync { deck: d });
@@ -2078,6 +2093,10 @@ pub struct MidiEngine {
     rolls: [Vec<u8>; DECKS],
     /// Each deck's pad mode, set by [`Target::PadMode`] buttons.
     pad_modes: [PadMode; DECKS],
+    /// Each deck's vinyl mode (see [`MidiEngine::vinyl`]), set by
+    /// [`Target::Vinyl`] buttons and on screen. Every deck starts as the
+    /// mapping's [`Mapping::vinyl`] says.
+    vinyl: [bool; DECKS],
     /// The deck each side of the controller is on (left, right), set by
     /// [`Target::DeckSelect`] buttons.
     sides: [u8; 2],
@@ -2146,15 +2165,21 @@ pub(crate) fn sc_live_4_preset_14() -> Mapping {
     m
 }
 
-/// The Denon SC Live 4's built-in mapping as it was at preset 15: no
+/// A built-in mapping as it was at preset 15: no VINYL buttons and no
 /// crossfader assign.
 #[cfg(test)]
-pub(crate) fn sc_live_4_preset_15() -> Mapping {
-    let mut m = builtin_preset("SC LIVE 4").unwrap();
+pub(crate) fn preset_15(port: &str) -> Mapping {
+    let mut m = builtin_preset(port).unwrap();
     m.preset_version = 15;
     m.bindings
-        .retain(|b| !matches!(b.target, Target::XfAssign { .. }));
+        .retain(|b| !matches!(b.target, Target::Vinyl { .. } | Target::XfAssign { .. }));
     m
+}
+
+/// The Denon SC Live 4's built-in mapping as it was at preset 15.
+#[cfg(test)]
+pub(crate) fn sc_live_4_preset_15() -> Mapping {
+    preset_15("SC LIVE 4")
 }
 
 /// A built-in mapping as it was up to preset 13, when a wheel's platter and
@@ -2326,6 +2351,7 @@ impl MidiEngine {
             gathered: Gathered::default(),
             rolls: std::array::from_fn(|_| Vec::new()),
             pad_modes: [PadMode::default(); DECKS],
+            vinyl: [mapping.vinyl; DECKS],
             sides: [0, 1],
             shift: HashSet::new(),
             key_hold: [None; DECKS],
@@ -2337,10 +2363,11 @@ impl MidiEngine {
     }
 
     /// Use another mapping (a controller just connected): nothing held,
-    /// every deck's pads on hot cues, the sides on decks A and B, the FX
-    /// units where it powers on.
+    /// every deck's pads on hot cues and in the mapping's vinyl mode, the
+    /// sides on decks A and B, the FX units where it powers on.
     pub fn load(&mut self, mapping: Mapping) {
         self.fx_deck = mapping_fx_decks(&mapping);
+        self.vinyl = [mapping.vinyl; DECKS];
         self.edit(|m| *m = mapping);
         self.learn = None;
         self.wizard = None;
@@ -2393,6 +2420,33 @@ impl MidiEngine {
             .get(deck as usize)
             .copied()
             .unwrap_or_default()
+    }
+
+    /// Whether deck `deck` is in vinyl mode: a hand on top of its jog
+    /// wheel holds the record, so turning it scratches. Off, the wheel only
+    /// nudges a playing deck and searches a paused one. This booth's
+    /// setting, for each deck: the room never sees it.
+    pub fn vinyl(&self, deck: u8) -> bool {
+        self.vinyl
+            .get(deck as usize)
+            .copied()
+            .unwrap_or(self.mapping.vinyl)
+    }
+
+    /// Turn deck `deck`'s vinyl mode on or off (its VINYL button, or the
+    /// one on screen). A record already held stays held until the hand
+    /// lets go of it.
+    pub fn set_vinyl(&mut self, deck: u8, on: bool) {
+        if let Some(v) = self.vinyl.get_mut(deck as usize) {
+            *v = on;
+        }
+    }
+
+    /// Every deck's vinyl mode, and the mapping's, which every deck starts
+    /// in (the Vinyl mode setting).
+    pub fn set_vinyl_all(&mut self, on: bool) {
+        self.mapping.vinyl = on;
+        self.vinyl = [on; DECKS];
     }
 
     /// True while a [`Target::Shift`] button is held.
@@ -3160,10 +3214,11 @@ impl MidiEngine {
                     };
                     out.push(MidiOut::Action(Action::XfAssign { deck, side }));
                 }
+                Target::Vinyl { deck } if down => self.set_vinyl(deck, !self.vinyl(deck)),
                 Target::JogTouch { deck } => {
                     let d = deck as usize;
                     let scratching = room.decks[d].scratching;
-                    if down && self.mapping.vinyl && !scratching {
+                    if down && self.vinyl(deck) && !scratching {
                         self.hand[d].clear();
                         self.free[d] = None;
                         out.push(MidiOut::Action(Action::JogTouch {
@@ -3531,7 +3586,7 @@ impl MidiEngine {
         let d = deck as usize;
         let st = &room.decks[d];
         let touch = Target::JogTouch { deck };
-        if !self.mapping.vinyl
+        if !self.vinyl(deck)
             || st.track.is_none()
             || self.mapping.bindings.iter().any(|b| b.target == touch)
         {
@@ -4082,6 +4137,7 @@ impl MidiEngine {
             // (Its value is the position: see `light_states`.)
             Target::XfAssign { deck } => room.xf_assign[deck as usize] != XfSide::Thru,
             Target::XfAssignSide { deck, side } => room.xf_assign[deck as usize] == side,
+            Target::Vinyl { deck } => self.vinyl(deck),
             // Lit while looping; LOOP IN also while it waits for LOOP OUT.
             Target::LoopIn { deck } => {
                 let d = &room.decks[deck as usize];
@@ -4501,6 +4557,10 @@ const DENON_ROLL_PAD: Option<(u8, u8)> = Some((63, 17));
 /// says where the channel is (0 left, 1 THRU, 2 right) and is sent the
 /// room's back. That's Mixxx's reading, taken from its Prime 4 mapping and
 /// not seen on an SC Live 4. Preset version 16 adds it.
+///
+/// VINYL (note 0x23) is [`Target::Vinyl`] for the deck the side is on: it
+/// keeps no state of its own, so Tandem does, and lights it. Preset version
+/// 16 adds it.
 fn denon_sc_live_4(device: &str) -> Mapping {
     let mut m = Mapping::empty(device);
     m.preset = Some("Denon SC Live 4".to_string());
@@ -4547,6 +4607,11 @@ fn denon_sc_live_4(device: &str) -> Mapping {
         m.bind(Trigger::note(ch, 0x22), Target::KeySyncOff { deck })
             .shift = true;
         m.bind(Trigger::note(ch, 0x21), Target::JogTouch { deck });
+        // VINYL: vinyl mode on or off for the deck the side is on. Note
+        // 0x23, a button whose state the software keeps, lit as the others
+        // (Mixxx's and Traktor's mappings; not seen here). Since preset 16.
+        m.bind(Trigger::note(ch, 0x23), Target::Vinyl { deck })
+            .light = DENON_BUTTON;
         // Turning the jog wheel: one message for its platter and its edge,
         // and the touch sensor tells them apart. Which message isn't known:
         // Traktor's mapping reads CC 0x36, counting, and Mixxx's the wheel's
@@ -4701,6 +4766,10 @@ fn hercules_inpulse_200_mk2(device: &str) -> Mapping {
         m.bind(Trigger::note(ch, 0x0A), Target::LoopDouble { deck });
         m.bind(Trigger::note(shift, 0x09), Target::LoopIn { deck });
         m.bind(Trigger::note(shift, 0x0A), Target::LoopOut { deck });
+        // SHIFT + LOOP is VINYL, as in Hercules' manual and other software:
+        // vinyl mode on or off. Its light is on the SHIFT layer, so the unit
+        // shows it while SHIFT is held. Since preset 16.
+        m.bind(Trigger::note(shift, 0x03), Target::Vinyl { deck });
         // Mixer channel: GAIN, a two-band EQ, FILTER, headphone cue.
         m.bind(Trigger::cc(ch, 0x00), Target::Volume { deck });
         m.bind(Trigger::cc(ch, 0x05), Target::Trim { deck });
@@ -6958,6 +7027,156 @@ mod tests {
         assert_eq!(light(&e, (0x95, 0x1F)), Some(1));
     }
 
+    /// VINYL (note 0x23 on the side's channel) turns vinyl mode on and off
+    /// for the deck the side is on, and for no other: each deck has its
+    /// own, the room hears nothing of it, and the button's light follows.
+    #[test]
+    fn sc_live_4_vinyl_buttons() {
+        let mut e = sc_live_4();
+        let room = RoomState::default();
+        let light = |e: &MidiEngine, key: (u8, u8)| {
+            e.lights(&room, &LocalParams::default())
+                .into_iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v)
+        };
+        let modes = |e: &MidiEngine| [0, 1, 2, 3].map(|d| e.vinyl(d));
+        // Every deck starts in vinyl mode, as the mapping says: lit.
+        assert_eq!(modes(&e), [true; 4]);
+        assert_eq!(light(&e, (0x94, 0x23)), Some(127));
+        assert_eq!(light(&e, (0x95, 0x23)), Some(127));
+        // The left VINYL: deck A off, and only deck A. Dim.
+        assert!(tap(&mut e, 0x94, 0x23).is_empty());
+        assert_eq!(modes(&e), [false, true, true, true]);
+        assert_eq!(light(&e, (0x94, 0x23)), Some(1));
+        assert_eq!(light(&e, (0x95, 0x23)), Some(127));
+        // The left side on deck C: the light shows C's, and VINYL works C.
+        tap(&mut e, 0x94, 0x1F);
+        assert_eq!(light(&e, (0x94, 0x23)), Some(127));
+        assert!(tap(&mut e, 0x94, 0x23).is_empty());
+        assert_eq!(modes(&e), [false, true, false, true]);
+        assert_eq!(light(&e, (0x94, 0x23)), Some(1));
+        // The right VINYL: deck B, then on deck D, deck D.
+        tap(&mut e, 0x95, 0x23);
+        assert_eq!(modes(&e), [false, false, false, true]);
+        tap(&mut e, 0x95, 0x1F);
+        tap(&mut e, 0x95, 0x23);
+        assert_eq!(modes(&e), [false; 4]);
+        // Pressed again: on again.
+        tap(&mut e, 0x95, 0x23);
+        assert_eq!(modes(&e), [false, false, false, true]);
+        assert_eq!(light(&e, (0x95, 0x23)), Some(127));
+        // The left side back on deck A: A's light, still dim.
+        tap(&mut e, 0x94, 0x1F);
+        assert_eq!(light(&e, (0x94, 0x23)), Some(1));
+    }
+
+    /// With a deck's vinyl mode off, a hand on top of its jog wheel doesn't
+    /// take hold of the record: turning it bends a playing deck and
+    /// searches a paused one. The deck beside it still scratches.
+    #[test]
+    fn vinyl_mode_off_only_nudges_that_deck() {
+        for playing in [true, false] {
+            let mut e = sc_live_4();
+            tap(&mut e, 0x94, 0x23);
+            assert!(!e.vinyl(0) && e.vinyl(1));
+            let mut room = jog_room(playing);
+            // Deck A: a hand on top, the wheel turned, the hand lifted.
+            let mut msgs = vec![(0, [0x94, 0x21, 0x7F])];
+            msgs.extend(ccs(1_000, 4_000, 4, 0x36, &[1; 100]));
+            msgs.push((410_000, [0x94, 0x21, 0x00]));
+            let acts = jogged(&mut e, &mut room, &msgs, 10_000);
+            assert!(
+                !acts
+                    .iter()
+                    .any(|(_, a)| matches!(a, Action::JogTouch { .. })),
+                "playing {playing}: {acts:?}"
+            );
+            assert!(!room.decks[0].scratching);
+            assert_eq!(bend_peak(&acts) > 0.0, playing, "playing {playing}");
+            assert_eq!(moved(&acts) > 0.0, !playing, "playing {playing}");
+            // Deck B, in vinyl mode: the same hand holds the record.
+            let mut msgs = vec![(500_000, [0x95, 0x21, 0x7F])];
+            msgs.extend(ccs(501_000, 4_000, 5, 0x36, &[1; 100]));
+            msgs.push((910_000, [0x95, 0x21, 0x00]));
+            let acts = jogged(&mut e, &mut room, &msgs, 10_000);
+            assert!(
+                acts.iter().any(|(_, a)| matches!(
+                    a,
+                    Action::JogTouch {
+                        deck: 1,
+                        down: true,
+                        ..
+                    }
+                )),
+                "playing {playing}: {acts:?}"
+            );
+            assert!(moved(&acts) > 0.0, "playing {playing}");
+        }
+    }
+
+    /// The Vinyl mode setting puts every deck in it, and is where every
+    /// deck starts when Tandem starts or a controller connects.
+    #[test]
+    fn the_vinyl_mode_setting_is_every_decks_and_where_they_start() {
+        let mut m = builtin_preset("SC LIVE 4").unwrap();
+        m.vinyl = false;
+        let modes = |e: &MidiEngine| [0, 1, 2, 3].map(|d| e.vinyl(d));
+        let mut e = MidiEngine::new(m.clone(), 0.08);
+        assert_eq!(modes(&e), [false; 4]);
+        e.set_vinyl(2, true);
+        assert_eq!(modes(&e), [false, false, true, false]);
+        e.set_vinyl_all(true);
+        assert!(e.mapping.vinyl);
+        assert_eq!(modes(&e), [true; 4]);
+        e.set_vinyl(1, false);
+        e.load(m);
+        assert_eq!(modes(&e), [false; 4]);
+    }
+
+    /// Saved SC Live 4 and Inpulse 200 MK2 mappings pick up VINYL by
+    /// themselves (preset 16), but not on a button the DJ has on something
+    /// else. (The SC Live 4's 4 + 4: preset 16 also brings its crossfader
+    /// assigns.)
+    #[test]
+    fn saved_mappings_gain_vinyl() {
+        for (port, n) in [("SC LIVE 4", 4 + 4), ("DJControl Inpulse 200 Mk2", 2)] {
+            let preset = builtin_preset(port).unwrap();
+            let mut saved = preset_15(port);
+            saved.jog_ticks_per_rev = Some(1012.0);
+            assert_eq!(saved.upgrade_from(&preset), n, "{port}");
+            assert_eq!(lacks(&preset, &saved), [] as [String; 0], "{port}");
+            assert_eq!(lacks(&saved, &preset), [] as [String; 0], "{port}");
+            assert_eq!(saved.preset_version, PRESET_VERSION);
+            assert_eq!(saved.jog_ticks_per_rev, Some(1012.0));
+            assert_eq!(saved.upgrade_from(&preset), 0, "only once");
+        }
+        // The Pioneers have nothing new at 16.
+        for port in ["DDJ-FLX6", "DDJ-FLX4"] {
+            let preset = builtin_preset(port).unwrap();
+            let mut saved = preset.clone();
+            saved.preset_version = 15;
+            assert_eq!(saved.upgrade_from(&preset), 0, "{port}");
+            assert_eq!(saved, preset);
+        }
+        // The left VINYL learned as RELOOP (on both of the side's decks, as
+        // Learn makes it): kept, and the right side's VINYL added (and the 4
+        // crossfader assigns).
+        let preset = builtin_preset("SC LIVE 4").unwrap();
+        let mut custom = sc_live_4_preset_15();
+        for deck in [0, 2] {
+            custom
+                .bind(Trigger::note(4, 0x23), Target::Reloop { deck })
+                .layered = true;
+        }
+        assert_eq!(custom.upgrade_from(&preset), 2 + 4);
+        let mut e = MidiEngine::new(custom, 0.08);
+        assert_eq!(tap(&mut e, 0x94, 0x23), act(Action::Reloop { deck: 0 }));
+        assert!(e.vinyl(0));
+        tap(&mut e, 0x95, 0x23);
+        assert!(!e.vinyl(1));
+    }
+
     #[test]
     fn jog_screens_show_the_sides_decks() {
         let preset = builtin_preset("SC LIVE 4").unwrap();
@@ -7166,8 +7385,8 @@ mod tests {
         let mut plain = sc_live_4_preset_14();
         // The 4 buttons; preset 15 also brought 8 for KEY LOCK (and SHIFT +
         // it) and 8 for SHIFT + PITCH BEND (the tempo range), and preset 16
-        // the 4 crossfader assigns.
-        assert_eq!(plain.upgrade_from(&preset), 4 + 16 + 4);
+        // the 4 crossfader assigns and 4 for VINYL.
+        assert_eq!(plain.upgrade_from(&preset), 4 + 16 + 4 + 4);
         assert_eq!(lacks(&preset, &plain), [] as [String; 0]);
         assert_eq!(lacks(&plain, &preset), [] as [String; 0]);
         assert_eq!(plain.preset_version, PRESET_VERSION);
@@ -7179,7 +7398,7 @@ mod tests {
         saved.bind(Trigger::note(4, 0x40), Target::LoopHalve { deck: 0 });
         saved.jog_ticks_per_rev = Some(1012.0);
         let mine = saved.clone();
-        assert_eq!(saved.upgrade_from(&preset), 3 + 16 + 4);
+        assert_eq!(saved.upgrade_from(&preset), 3 + 16 + 4 + 4);
         assert_eq!(saved.jog_ticks_per_rev, Some(1012.0));
         assert_eq!(
             lacks(&mine, &saved),
@@ -7399,7 +7618,8 @@ mod tests {
         let preset = builtin_preset("SC LIVE 4").unwrap();
         assert_eq!(preset.preset_version, 16);
         let mut plain = sc_live_4_preset_15();
-        assert_eq!(plain.upgrade_from(&preset), 4);
+        // The 4 assigns, and preset 16's 4 VINYL bindings.
+        assert_eq!(plain.upgrade_from(&preset), 4 + 4);
         assert_eq!(lacks(&preset, &plain), [] as [String; 0]);
         assert_eq!(lacks(&plain, &preset), [] as [String; 0]);
         assert_eq!(plain.preset_version, PRESET_VERSION);
@@ -7408,7 +7628,7 @@ mod tests {
         let mut saved = sc_live_4_preset_15();
         saved.bind(Trigger::note(1, 0x0F), Target::BrowseBack);
         let mine = saved.clone();
-        assert_eq!(saved.upgrade_from(&preset), 3);
+        assert_eq!(saved.upgrade_from(&preset), 3 + 4);
         assert_eq!(
             lacks(&mine, &saved),
             [] as [String; 0],
@@ -7745,8 +7965,8 @@ mod tests {
         plain.jog_ticks_per_rev = Some(1012.0);
         // 8 for KEY LOCK; preset 15 also brought 8 for SHIFT + PITCH BEND
         // (the tempo range) and the 4 Sweep FX buttons, and preset 16 the 4
-        // crossfader assigns.
-        assert_eq!(plain.upgrade_from(&preset), 8 + 8 + 4 + 4);
+        // crossfader assigns and 4 for VINYL.
+        assert_eq!(plain.upgrade_from(&preset), 8 + 8 + 4 + 4 + 4);
         assert_eq!(lacks(&preset, &plain), [] as [String; 0]);
         assert_eq!(lacks(&plain, &preset), [] as [String; 0]);
         assert_eq!(plain.preset_version, PRESET_VERSION);
@@ -7775,10 +7995,11 @@ mod tests {
                 .layered = true;
         }
         // The right side's, and preset 15's 8 tempo range bindings and 4
-        // Sweep FX buttons, and preset 16's 4 crossfader assigns.
+        // Sweep FX buttons, and preset 16's 4 crossfader assigns and 4
+        // VINYL bindings.
         assert_eq!(
             custom.upgrade_from(&preset),
-            4 + 8 + 4 + 4,
+            4 + 8 + 4 + 4 + 4,
             "the right side's"
         );
         let mut e = MidiEngine::new(custom, 0.08);
@@ -8330,8 +8551,8 @@ mod tests {
         assert!(plain_ranges(&plain).is_empty());
         // 8 for the tempo ranges; preset 15 also brought 8 for KEY LOCK (and
         // SHIFT + it) and the 4 Sweep FX buttons, and preset 16 the 4
-        // crossfader assigns.
-        assert_eq!(plain.upgrade_from(&preset), 8 + 8 + 4 + 4);
+        // crossfader assigns and 4 for VINYL.
+        assert_eq!(plain.upgrade_from(&preset), 8 + 8 + 4 + 4 + 4);
         assert_eq!(lacks(&preset, &plain), [] as [String; 0]);
         assert_eq!(lacks(&plain, &preset), [] as [String; 0]);
         assert_eq!(plain.preset_version, PRESET_VERSION);
@@ -8575,12 +8796,19 @@ mod tests {
             );
             // SHIFT + LOAD ejects.
             assert_eq!(tap(&mut e, shift, 0x0D), act(Action::Eject { deck }));
-            // SHIFT's own note does nothing, nor do SHIFT + PLAY (stutter),
-            // SHIFT + LOOP (vinyl mode) or SHIFT + the headphone cue.
+            // SHIFT's own note does nothing, nor do SHIFT + PLAY (stutter)
+            // or SHIFT + the headphone cue.
             assert!(tap(&mut e, st, 0x04).is_empty());
-            for note in [0x07, 0x03, 0x0C] {
+            for note in [0x07, 0x0C] {
                 assert!(tap(&mut e, shift, note).is_empty(), "{note:02X}");
             }
+            // SHIFT + LOOP is VINYL: this deck's vinyl mode, off and on
+            // again, and nothing for the room.
+            assert!(e.vinyl(deck));
+            assert!(tap(&mut e, shift, 0x03).is_empty());
+            assert!(!e.vinyl(deck));
+            tap(&mut e, shift, 0x03);
+            assert!(e.vinyl(deck));
         }
     }
 
@@ -8829,11 +9057,17 @@ mod tests {
             let lights = e.lights(room, local);
             lights.iter().find(|(kk, _)| *kk == k).map(|x| x.1)
         };
-        // At rest: eleven lights a side, all off. A light is a note-on to
+        // At rest: twelve lights a side, all off but VINYL (SHIFT + LOOP,
+        // on the SHIFT layer): vinyl mode starts on. A light is a note-on to
         // its button's own note, 127 lit and 0 off.
         let rest = e.lights(&room, &local);
-        assert_eq!(rest.len(), 22);
-        assert!(rest.iter().all(|&(_, v)| v == 0), "{rest:02X?}");
+        assert_eq!(rest.len(), 24);
+        let vinyl = |k: &(u8, u8)| matches!(k, (0x94 | 0x95, 0x03));
+        assert!(
+            rest.iter()
+                .all(|&(k, v)| v == if vinyl(&k) { 127 } else { 0 }),
+            "{rest:02X?}"
+        );
         // Deck A playing in sync with hot cue 3 set and its headphone cue
         // on; deck B loaded and paused.
         room.decks[0] = crate::model::DeckState {
@@ -8928,7 +9162,7 @@ mod tests {
                 .filter(|b| b.target.deck() == Some(d))
                 .count()
         };
-        assert_eq!((on(0), on(1), on(2), on(3)), (31, 31, 0, 0));
+        assert_eq!((on(0), on(1), on(2), on(3)), (32, 32, 0, 0));
         // No fine half (CC n + 32) of a fader is anything else's message.
         for b in &preset.bindings {
             if b.trigger.kind == MidiKind::Cc {
@@ -10953,7 +11187,7 @@ mod tests {
         // Vinyl mode off: it bends and searches.
         for playing in [true, false] {
             let mut e = split(false);
-            e.mapping.vinyl = false;
+            e.set_vinyl_all(false);
             let acts = jogged(
                 &mut e,
                 &mut jog_room(playing),
