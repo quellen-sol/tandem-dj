@@ -119,6 +119,9 @@ impl StreamClock {
 pub enum LaneKind {
     Live,
     Broadcast,
+    /// A recording's: the master bus as the master meter reads it, before
+    /// any booth's own level, with no sync click and no headphones.
+    Record,
 }
 
 const SUB: usize = 64;
@@ -1092,10 +1095,15 @@ impl Lane {
                     peaks.master[1] = peaks.master[1].max(m[1].abs());
                 }
                 let tf = ts + (i as f64 * us_per_frame) as i64;
-                let click = if local.click { click_sample(tf) } else { 0.0 };
                 let (out_gain, hp) = match self.kind {
                     LaneKind::Live => (local.master_level, local.hp_level),
                     LaneKind::Broadcast => (local.bcast_level, 0.0),
+                    LaneKind::Record => (1.0, 0.0),
+                };
+                let click = if local.click && self.kind != LaneKind::Record {
+                    click_sample(tf)
+                } else {
+                    0.0
                 };
                 let o = (f + i) * 2;
                 master[o] = soft_clip(m[0] * out_gain + click);

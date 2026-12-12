@@ -584,6 +584,8 @@ impl TandemApp {
         if self.settings.audio != before {
             self.restart_audio();
         }
+        ui.add_space(6.0);
+        self.record_settings(ui);
         ui.separator();
         ui.label(RichText::new("Status").strong());
         for s in self.audio.status.clone() {

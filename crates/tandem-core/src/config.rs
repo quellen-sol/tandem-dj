@@ -144,6 +144,8 @@ pub struct Settings {
     pub quantize_loops: bool,
     /// What the Drop Matcher was last set to.
     pub drop_match: DropMatchPrefs,
+    /// Where REC saves recordings. None: the Music folder.
+    pub record_dir: Option<PathBuf>,
 }
 
 /// What the Drop Matcher remembers from one use to the next: this booth's
@@ -232,6 +234,7 @@ impl Default for Settings {
             fx_strip: true,
             quantize_loops: true,
             drop_match: DropMatchPrefs::default(),
+            record_dir: None,
         }
     }
 }
@@ -332,6 +335,9 @@ pub struct Paths {
     pub library_cache: PathBuf,
     pub consent_log: PathBuf,
     pub log_file: PathBuf,
+    /// Names the files of a recording while it runs, so one left
+    /// unfinished by a crash is repaired at the next start.
+    pub recording_marker: PathBuf,
 }
 
 impl Paths {
@@ -377,6 +383,7 @@ impl Paths {
             library_cache: data_dir.join("library-cache.json"),
             consent_log: data_dir.join("consent-log.jsonl"),
             log_file: data_dir.join("tandem.log"),
+            recording_marker: data_dir.join("recording.txt"),
             config_dir,
             data_dir,
             shared_dir,

@@ -429,6 +429,59 @@ fn run(root: &std::path::Path, say: &mut dyn FnMut(&str)) -> anyhow::Result<()> 
     );
     say("all booths render identical audio for the same moment, effects included, the broadcaster's feed too");
 
+    // Recording: the same moments make the same file on two booths, and a
+    // recording on its own thread is saved when it's stopped.
+    let rec_dir = root.join("recordings");
+    let record_on = |snap: &crate::render::AudioSnapshot, stem: &str| -> anyhow::Result<Vec<u8>> {
+        let mut job = crate::record::Job::new(&rec_dir, stem, t, 0, None)?;
+        ensure!(
+            job.pump(snap, t + 1_000_000, Some(t + 1_000_000))?,
+            "the recording didn't reach the stop"
+        );
+        let st = job.finish();
+        ensure!(st.error.is_none(), "recording failed: {:?}", st.error);
+        let path = st
+            .file()
+            .ok_or_else(|| anyhow::anyhow!("no recording file"))?;
+        Ok(std::fs::read(path)?)
+    };
+    let (rec_a, rec_b) = (record_on(&snaps.0, "Alice")?, record_on(&snaps.1, "Bob")?);
+    ensure!(
+        rec_a.len() as u64 == crate::record::HEADER_LEN + 48_000 * 6,
+        "a one-second recording is {} bytes",
+        rec_a.len()
+    );
+    ensure!(
+        rec_a == rec_b,
+        "two booths' recordings of the same moments differ"
+    );
+    let (snap_handle, clock) = {
+        let a = alice.lock();
+        (a.snapshot_handle(), a.clock())
+    };
+    let rec = crate::record::Recorder::start(&rec_dir, "Live", snap_handle, clock, 100_000, None)?;
+    std::thread::sleep(Duration::from_millis(300));
+    let st = rec.finish();
+    ensure!(
+        st.error.is_none() && (0.25..1.0).contains(&st.seconds()),
+        "recording on its thread: {st:?}"
+    );
+    let decoded = crate::audio::decode_file(
+        st.file()
+            .ok_or_else(|| anyhow::anyhow!("no recording file"))?,
+        crate::model::TrackId([0x5E; 32]),
+    )?;
+    ensure!(
+        decoded.frames.len() as u64 == st.frames && decoded.sample_rate == 48_000,
+        "the recording decodes as {} frames at {} Hz",
+        decoded.frames.len(),
+        decoded.sample_rate
+    );
+    say(&format!(
+        "a recording of the same second is the same file on two booths, and one stopped after 0.3 s holds {:.2} s",
+        st.seconds()
+    ));
+
     // Sharing: Alice offers her folder, Bob accepts.
     alice
         .lock()
