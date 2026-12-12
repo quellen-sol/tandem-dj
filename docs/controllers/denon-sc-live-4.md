@@ -1,8 +1,8 @@
 # Denon SC Live 4: deck layers and jog wheels
 
-**Status:** DECK confirmed on a unit on 2026-11-24 by a DJ's DECK button check (v0.15.1, report [6]): it leaves deck switching to the software. Researched 2026-11-23, when an owner reported that DECK "doesn't work" in Tandem and that "the controller handles the deck switching". Built-in preset "Denon SC Live 4" since v0.11.11; decks C and D since preset 14; KEY LOCK / KEY SYNC, SHIFT + PITCH BEND tempo ranges and the Sweep FX buttons since preset 15 (2026-11-28, asked for by an owner, not yet tried on a unit); VINYL since preset 16 (2026-12-11, asked for by an owner, not yet tried on a unit).
+**Status:** DECK confirmed on a unit on 2026-11-24 by a DJ's DECK button check (v0.15.1, report [6]): it leaves deck switching to the software. Researched 2026-11-23, when an owner reported that DECK "doesn't work" in Tandem and that "the controller handles the deck switching". Built-in preset "Denon SC Live 4" since v0.11.11; decks C and D since preset 14; KEY LOCK / KEY SYNC, SHIFT + PITCH BEND tempo ranges and the Sweep FX buttons since preset 15 (2026-11-28, asked for by an owner, not yet tried on a unit); VINYL and the crossfader assign arrows since preset 16 (2026-12-11, asked for by an owner, not yet tried on a unit).
 
-This covers DECK, the jog wheel screens' deck number and mixer channels 3 and 4 (what decks C and D need), [the jog wheels](#the-jog-wheels), whose turn the sources disagree about and nobody has recorded yet, and [KEY LOCK, tempo ranges and Sweep FX](#key-lock-tempo-ranges-and-sweep-fx-preset-15). The rest of the map is in the preset's comments in `crates/tandem-core/src/mapping.rs` (`denon_sc_live_4`). Status bytes are written as sent (`94 1F` = note 0x1F on MIDI channel 5). Tandem's `Trigger` channel is the status byte's low digit.
+This covers DECK, the jog wheel screens' deck number and mixer channels 3 and 4 (what decks C and D need), [the jog wheels](#the-jog-wheels), whose turn the sources disagree about and nobody has recorded yet, [KEY LOCK, tempo ranges and Sweep FX](#key-lock-tempo-ranges-and-sweep-fx-preset-15), and [the crossfader assign arrows](#crossfader-assign-preset-16). The rest of the map is in the preset's comments in `crates/tandem-core/src/mapping.rs` (`denon_sc_live_4`). Status bytes are written as sent (`94 1F` = note 0x1F on MIDI channel 5). Tandem's `Trigger` channel is the status byte's low digit.
 
 ## Why DECK did nothing (up to preset 13)
 
@@ -60,7 +60,7 @@ The DECK button check asks the left screen to show 3 with Mixxx's box and digit 
 
 ## Mixer channels 3 and 4
 
-Same CCs as channels 1 and 2, on MIDI channels 3 and 4 (`B2` / `B3`): gain `0x03`, high `0x04`, mid `0x06`, low `0x08`, sweep FX `0x0B`, fader `0x0E`, cue note `0x0D` (`92` / `93`). Grade: read in mappings [1] [2]. Each strip also has a crossfader assign switch on note `0x0F` ([1] only), which Tandem has no target for. The DECK button check records what channels 3 and 4's faders send.
+Same CCs as channels 1 and 2, on MIDI channels 3 and 4 (`B2` / `B3`): gain `0x03`, high `0x04`, mid `0x06`, low `0x08`, sweep FX `0x0B`, fader `0x0E`, cue note `0x0D` (`92` / `93`). Grade: read in mappings [1] [2]. Each strip also has crossfader assign arrows, on note `0x0F` by [1] only: see [Crossfader assign](#crossfader-assign-preset-16). The DECK button check records what channels 3 and 4's faders send.
 
 ## The jog wheels
 
@@ -113,15 +113,35 @@ Asked for on 2026-11-28 by an owner: "key sync / shift key sync", "the options t
 - **The pitch fader** is read by its coarse half as 7-bit, with 64 taken as exactly the middle (as Mixxx reads a 7-bit control), so the middle is 0% even at ±100%.
 - **The Sweep FX buttons** are `Target::SweepFx` for the whole mixer, not layered: a press chooses one, a press on the chosen one turns them off. Lit 127 when chosen, 1 otherwise; Tandem doesn't flash it. Tandem's own echo, noise and wash out are shaped after the guide and Mixxx's mapping, not measured against the unit (`docs/DESIGN.md`, Sweep FX).
 
+## Crossfader assign (preset 16)
+
+Asked for on 2026-12-11 by an owner: the arrow buttons below each channel's mixer strip should put the channel on the crossfader's left, its right, or neither (THRU), as the unit's lights show. Nothing here has been seen on a unit.
+
+| | Message | Grade | Sources |
+|---|---|---|---|
+| Crossfader assign, mixer channels 1 to 4 | note `0x0F` on the channel's MIDI channel (`90 0F` to `93 0F`), its value saying where the channel is: 0 left, 1 THRU, 2 right | read in a mapping, but copied word for word from its Prime 4 mapping, whose assign is a three-position switch | [1]; [11] |
+| What the control is | two arrow buttons below each channel, lit for its side (the owner). Engine OS's guide: it "routes the audio playing on the corresponding channel to either side of the crossfader (A or B), or bypasses the crossfader and sends the audio directly to the program mix (center, Thru)". VirtualDJ's page calls them switches with L, THRU and R positions | the owner; guide; VirtualDJ's manual | [4]; [12] |
+| Its lights | not known: Mixxx sends them nothing, so either the unit lights them itself or nobody has tried | unknown | [1] |
+
+The value being the position fits a unit that keeps the position itself and lights its own arrows, which would also explain why Mixxx sends them nothing. If instead each arrow sends a note of its own, Mixxx's reading is wrong for the SC Live 4.
+
+**What Tandem does:**
+
+- **The arrows** are `Target::XfAssign` on note `0x0F` of mixer channels 1 to 4 (decks A to D): 0 puts the channel on the crossfader's left, 1 through (THRU) and 2 on its right, for the whole room, as a click on ◀ • ▶ on screen does. A note off counts as 0. It isn't layered: DECK and SHIFT change nothing.
+- **The lights:** Tandem sends the room's position back on the same note (`90 0F 00` left, `01` THRU, `02` right), when Tandem connects and whenever anyone changes it, in case the unit lights its arrows from that. A guess.
+- **If the arrows do nothing:** press one with **Settings → Controller** open and read **Last message**. If each arrow sends a note of its own, learn them as **Crossfader assign ◀** and **▶** in the deck's channel group (`Target::XfAssignSide`): a press puts the channel on that side, a press on the side it's on puts it through, and Tandem lights the arrow for the side.
+
 ## Sources
 
-1. Mixxx PR #17201, "Denon SC Live 4: add controller mapping" (open): `Denon-SC-Live-4-scripts.js` at 5d977dd6, lines 224–261 and 400–470, and its manual page. https://github.com/mixxxdj/mixxx/pull/17201
+1. Mixxx PR #17201, "Denon SC Live 4: add controller mapping" (open): `Denon-SC-Live-4-scripts.js` at 5d977dd6, lines 224–261, 400–470 and 1106–1113 (the crossfader assign), and its manual page. https://github.com/mixxxdj/mixxx/pull/17201
 2. Vi_Ti's Traktor mapping `denon-sc-live-4-vt-0-2.tsi`, attached to https://community.native-instruments.com/discussion/45563/denon-dj-sc-live-4-traktor-mapping
 3. Mixxx PR #4027 (Denon Prime 4), review comment of 2022-07-14: https://github.com/mixxxdj/mixxx/pull/4027#discussion_r920952146
-4. Engine OS user guide v5.3.0: p.25 (DECK and the jog display's active deck), the Track End Warning setting (the flashing DECK button), the SC Live 4's Sweep FX buttons (item 25, p.24), Key Sync (42) and Pitch Bend (44, p.25), and pp.51–52 (the pitch fader's ranges, key lock, key reset and key sync). https://cdn.inmusicbrands.com/engine/53/PRIME%204%2C%20PRIME%204%2B%2C%20PRIME%202%2C%20PRIME%20GO%2C%20PRIME%20GO%2B%2C%20SC%20LIVE%204%2C%20SC%20LIVE%202%20-%20User%20Guide%20-%20v5.3.0.pdf
+4. Engine OS user guide v5.3.0: p.25 (DECK and the jog display's active deck), the Track End Warning setting (the flashing DECK button), the SC Live 4's Crossfader Assign (item 14, p.24) and Sweep FX buttons (item 25, p.24), Key Sync (42) and Pitch Bend (44, p.25), and pp.51–52 (the pitch fader's ranges, key lock, key reset and key sync). https://cdn.inmusicbrands.com/engine/53/PRIME%204%2C%20PRIME%204%2B%2C%20PRIME%202%2C%20PRIME%20GO%2C%20PRIME%20GO%2B%2C%20SC%20LIVE%204%2C%20SC%20LIVE%202%20-%20User%20Guide%20-%20v5.3.0.pdf
 5. VirtualDJ's and Serato's SC Live 4 pages describe DECK as switching layers 1/3 and 2/4, but both drive the unit through Denon's own driver, so they say nothing about plain MIDI.
 6. A DJ's `deck-check` report, Tandem v0.15.1, 2026-11-24 16:22 UTC (kept as test data in `deck_check.rs`: `CHECKED`).
 7. Mixxx PR #12047 (Denon Prime GO), `Denon-Prime-GO.midi.xml` at fcf0cd50. https://github.com/mixxxdj/mixxx/pull/12047
 8. Mixxx's Numark Mixstream Pro mapping (merged, PR #15732): `B2 37` / `B2 4D`, touch note 0x21.
 9. Denon's LC6000 PRIME MIDI Specification v1.0, "Double Precision Control": Jog Wheel, upper byte CC 55, lower byte CC 54, relative data. https://cdn.inmusicbrands.com/denondj/lc6000/LC6000-PRIME-MIDI-Specification-v1.0.pdf
 10. VirtualDJ's SC Live 4 manual, Decks: KEYLOCK and PITCH BEND. https://virtualdj.com/manuals/hardware/denon/sclive4/layout/decks.html
+11. Mixxx PR #4027 (Denon Prime 4), `Denon-Prime-4-scripts.js` at b5c7cca3, lines 641–648: the same `xFaderSwitch` as [1]'s, `inSetValue(value)` on `90 0F` + the channel. https://github.com/mixxxdj/mixxx/pull/4027
+12. VirtualDJ's SC Live 4 manual, Mixer & Effects: "CF ASSIGN. Use these switchers to assign each mixer channel to a side of the Crossfader." https://virtualdj.com/manuals/hardware/denon/sclive4/layout/mixer.html
