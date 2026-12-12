@@ -8811,7 +8811,7 @@ mod tests {
                 .filter(|b| b.target.deck() == Some(d))
                 .count()
         };
-        assert_eq!((on(0), on(1), on(2), on(3)), (31, 31, 0, 0));
+        assert_eq!((on(0), on(1), on(2), on(3)), (32, 32, 0, 0));
         // No fine half (CC n + 32) of a fader is anything else's message.
         for b in &preset.bindings {
             if b.trigger.kind == MidiKind::Cc {
