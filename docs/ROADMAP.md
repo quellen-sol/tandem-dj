@@ -890,7 +890,31 @@ Asked for by the owner ([#9](https://github.com/quellen-sol/tandem-dj/issues/9))
 7. Record, then close Tandem with the window's ✕: is the file there and complete? Record, then end `tandem.exe` in Task Manager: does the file play up to about then, and does the next start say it was saved?
 8. Record for a long set (an hour or more) with the CPU busy: any gaps or clicks?
 
-### v0.18.3
+### v0.18.1: reordering your own crates by hand
+
+Asked for by the owner ([#11](https://github.com/quellen-sol/tandem-dj/issues/11)): "How do I reorder songs in crates in Tandem? Is there a way? if not, let's implement". There was no way.
+
+- **Drag a track up or down one of your crates** (under **MY CRATES**) to move it. A green line between two rows shows where it will land, and the label by the pointer shows **↕**. Let go and it's there, selected. Held near the top or bottom edge of the list, the list scrolls, so a long crate can be reordered end to end.
+- **The order is the crate's own:** saved in `crates.json` at once, the same after a restart, the order the browse knob walks, and, for a crate shared live, the order the other DJs see within a second or so, as with a track added or a rename. A file that has gone missing keeps its place among the others.
+- **Only in the crate's own order.** Sorted by a column or filtered by a search, the rows aren't in the crate's order, so a track can't be moved there: no line, the pointer says no, and the label says why (sorted by BPM: click BPM until its arrow goes; searching: clear the search). Sorting and searching never change the saved order.
+- **As before:** dragging a track onto another crate on the left puts it there, and so does dragging a deck's waveform onto a crate. Folders, Serato crates, Shared with me, All Music and lists other DJs share can't be reordered.
+- A DJ showing a list shared live sorted by a column now sorts it again when its DJ reorders it, even if the tracks that swapped have the same BPM and key.
+- Protocol unchanged (21): v0.18.1 shares a room with v0.17.2 to v0.18.0.
+
+**Not tried on a PC.** Checked by the unit tests in tandem-core (moving to the top, the end and the middle, moves that change nothing, the order after a restart, a missing file), by the UI tests (the line between the right two rows, letting go there, scrolling at the list's edge, no line and the reason while sorted or searched, a track from the crate still going into another crate) and by the self-test, in which a crate shared live and reordered reaches three other booths in its new order. These ran on Linux; the Windows build and its self-test pass in CI. Nobody has dragged a track in a crate in the app, seen the line or the reason on screen, restarted Tandem after a move or walked a reordered crate with a controller.
+
+#### Test plan for reordering a crate
+
+1. Make a crate of six tracks. Drag the fourth up: does a green line follow, between two rows? Let go above the first: is it first now, and selected?
+2. Drag the first track down below the last one (into the empty space under the list too): is it last?
+3. Close Tandem and open it: is the crate in the new order? Turn the browse knob through it: same order?
+4. Click **BPM**: sorted. Drag a track within the list: no line, the pointer says no, and the label says why. Let go: does anything change? Click BPM until its arrow goes: is the order from step 3 back, unchanged? The same with a search typed in.
+5. With a crate of 40 tracks and a short library, drag the first and hold it at the list's bottom edge: does it scroll to the end? Let go there: is it last?
+6. Drag a track from the crate onto another crate on the left: is it added there and still in this crate, in its place? Drag a deck's waveform onto the crate: added at the end?
+7. In a room, share the crate live and reorder it: does the other DJ see the new order within a second or two? With their view of it sorted by a column, does it stay sorted correctly?
+8. In a Serato crate, a folder and a list another DJ shares live, drag a track up or down: nothing moves.
+
+### v0.18.3: hot cues and grid edits always saved
 
 Asked for by the owner: hot cues and beatgrid edits must save permanently. Since v0.17.2 they were saved, but some never were or didn't last:
 
