@@ -11,6 +11,7 @@ mod ui_deck_check;
 mod ui_decks;
 mod ui_dialogs;
 mod ui_drop_match;
+mod ui_filter;
 mod ui_jog_check;
 mod ui_library;
 mod ui_meters;

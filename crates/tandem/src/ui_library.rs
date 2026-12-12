@@ -5,6 +5,7 @@ use crate::app::{
     OverList, Source, TandemApp,
 };
 use crate::ui_decks::{fmt_time, DeckLayout, FxStrip, DECK_COLORS};
+use crate::ui_filter::{filter_button, filter_line, DeckNow};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, RichText, Sense};
 use std::path::PathBuf;
 use tandem_core::config::SortColumn;
@@ -765,9 +766,22 @@ impl TandemApp {
         let live = view.live.iter().find(|l| l.key == key).cloned();
         let room_crate = src.room_crate(view).cloned();
 
+        let decks: Vec<DeckNow> = (0..shown)
+            .map(|d| {
+                let st = &view.room.decks[d];
+                let loaded = st.track.is_some();
+                DeckNow {
+                    letter: deck_letter(d),
+                    color: DECK_COLORS[d],
+                    bpm: st.effective_bpm_at(view.now).filter(|_| loaded),
+                    key: st.tempo_key().filter(|_| loaded),
+                }
+            })
+            .collect();
         ui.horizontal(|ui| {
             ui.label(RichText::new(self.list_label(&src, view)).strong());
             self.search_box(ui);
+            filter_button(ui, &mut self.ui.filter, &decks);
             ui.label("Load to");
             let spacing = ui.spacing().item_spacing.x;
             ui.spacing_mut().item_spacing.x = 3.0;
@@ -883,6 +897,9 @@ impl TandemApp {
         if let Some(e) = error {
             ui.label(RichText::new(e).color(Color32::from_rgb(240, 90, 90)));
         }
+        if self.ui.filter.on.is_on() && filter_line(ui, &self.ui.filter.on, self.ui.filter.counts) {
+            self.ui.filter.clear();
+        }
 
         let row_h = 22.0;
         let width = ui.available_width();
@@ -965,6 +982,9 @@ impl TandemApp {
         if n == 0 {
             ui.add_space(12.0);
             let hint = match src {
+                _ if self.ui.filter.counts.hidden > 0 => {
+                    "Nothing here gets through the filter. ✖ Clear filter shows every track."
+                }
                 Source::Room => "Tracks you or the other DJs load will appear here.",
                 Source::Shared => "Nothing shared with you yet.",
                 Source::Live { .. } if room_crate.is_none() => "No longer shared.",
