@@ -683,7 +683,7 @@ fn run(root: &std::path::Path, say: &mut dyn FnMut(&str)) -> anyhow::Result<()> 
     let listed = dave_lib.lock().lists[&crate_key].tracks.clone();
     dave.lock()
         .update_live(&crate_key, "Dave's warm-up".into(), listed);
-    wait_for(
+    let took = wait_for(
         "Dave's new order to reach the other DJs",
         Duration::from_secs(10),
         || everyone_sees(&["Live Two", "Live One"]),
@@ -694,7 +694,10 @@ fn run(root: &std::path::Path, say: &mut dyn FnMut(&str)) -> anyhow::Result<()> 
             .iter()
             .all(|h| h.lock().view().room_crates.is_empty())
     })?;
-    say("a crate shared live and reordered by hand reaches the other DJs in its new order");
+    say(&format!(
+        "a crate shared live and reordered by hand reaches the other DJs in its new order in {:.2} s",
+        took.as_secs_f64()
+    ));
 
     // A dropped link: Bob gets back in by himself, and the room has both
     // DJs' moves from while he was out.
